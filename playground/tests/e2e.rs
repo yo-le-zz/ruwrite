@@ -216,6 +216,20 @@ fn disassembles_a_function() {
 }
 
 #[test]
+fn recovers_a_readable_approximation_of_a_function() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    let src = exe.function("compute").unwrap().recover().unwrap();
+    // Honest about what it is, every time.
+    assert!(src.contains("not a decompiler"));
+    // A real local from debug info, not a synthesised `var_...` name.
+    assert!(src.contains("a: i32") || src.contains("let a"), "{src}");
+    assert!(src.contains("return;"), "{src}");
+    assert!(src.starts_with("fn "), "{src}");
+    assert!(src.contains("compute("), "{src}");
+}
+
+#[test]
 fn replaces_byte_patterns() {
     let t = Copy::of(TARGET);
     let mut exe = t.open();

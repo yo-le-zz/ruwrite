@@ -203,6 +203,43 @@ build](#limitations-read-this)): one made through a register loaded from the
 slot is left untouched, and nothing is touched when the signedness does not
 change. Without `.cascade()`, `set` behaves exactly as before.
 
+### Recovering a function's source
+
+```rust
+println!("{}", exe.function("compute")?.recover()?);
+```
+
+Produces an annotated, best-effort pseudo-Rust rendering of the function's
+body, for example:
+
+```rust
+fn demo::compute() -> i32 {
+    // Best-effort reconstruction from machine code, not a decompiler:
+    // control flow is not rebuilt, only annotated, and expressions are
+    // not inferred. Lines ruwrite is not confident about are left as a
+    // raw instruction comment instead of guessed Rust. Do not assume
+    // this compiles or matches the original source exactly.
+    let a: i32 = 3;
+    let b: i32 = 4;
+    // 0x238a4: lea rdi,[rsp+10h]
+    core::hint::black_box::<&i32>(/* arguments not reconstructed */);
+    // 0x238ce: if (last comparison) < -> jump to 0x238d9
+    return;
+}
+```
+
+**This is not a decompiler.** `recover` does not rebuild control flow (no
+`if`/`while`/`loop` nesting), does not infer expressions, and the result is
+not guaranteed to compile or to match the original source — it recognises
+the same narrow patterns the rest of ruwrite already understands well (a
+constant written to a variable's stack slot, a comparison against one, a
+direct call, a return) and renders those as readable lines; everything else
+is left as a commented, raw disassembly line rather than a guess dressed up
+as code. With debug info, locals keep their real names and types and the
+signature is filled in from DWARF; without it, slots are named from their
+stack offset (`var_RBP_neg0x4`) and the signature is marked unknown.
+Supported on x86 and x86_64, like disassembly.
+
 ## Protecting your program
 
 A program can declare parts of itself that nobody may rewrite with ruwrite —

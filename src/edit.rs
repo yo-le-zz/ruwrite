@@ -70,6 +70,42 @@ impl<'a> FunctionEditor<'a> {
         Ok(lines)
     }
 
+    /// Best-effort, annotated pseudo-Rust reconstruction of the function's
+    /// body (x86 and x86_64 only).
+    ///
+    /// **This is not a decompiler.** It does not rebuild control flow (no
+    /// `if`/`while`/`loop` nesting), does not infer expressions, and the
+    /// result is not guaranteed to compile or to match the original source.
+    /// It renders the same constructs `ruwrite` already understands well — a
+    /// constant written to a variable's stack slot, a comparison against
+    /// one, a direct call, a return — as readable lines, and leaves
+    /// everything else as a commented, raw disassembly line rather than a
+    /// guess dressed up as code. With debug info (`debug = true`), variables
+    /// keep their real names and types; without it, slots are named from
+    /// their stack offset and the signature is marked unknown.
+    pub fn recover(&self) -> Result<String> {
+        let bitness = match self.exe.arch() {
+            Arch::X86 => 32,
+            Arch::X86_64 => 64,
+            other => return Err(Error::unsupported("recovery", other)),
+        };
+        let dwarf = self.exe.find_dw_function(self.function.address);
+        let functions = self.exe.functions();
+        Ok(crate::recover::recover(
+            &self.function.name,
+            self.function.address,
+            self.bytes()?,
+            bitness,
+            dwarf,
+            |target| {
+                functions
+                    .iter()
+                    .find(|f| f.address == target)
+                    .map(|f| f.name.clone())
+            },
+        ))
+    }
+
     /// Makes the function return `value` without running its body.
     ///
     /// The value must match the return type of the function (an `i32`

@@ -346,6 +346,18 @@ impl Executable {
         Some((func.ret.clone(), func.params.clone()))
     }
 
+    /// The DWARF function record starting at `address`, when debug
+    /// information is available and describes it. Used by
+    /// [`crate::edit::FunctionEditor::recover`] to recover real variable
+    /// names and types.
+    pub(crate) fn find_dw_function(&self, address: u64) -> Option<&dwarf::DwFunction> {
+        self.debug()
+            .ok()?
+            .functions
+            .iter()
+            .find(|f| f.ranges.iter().any(|&(begin, _)| begin == address))
+    }
+
     pub(crate) fn endian(&self) -> Endian {
         self.info.endian
     }

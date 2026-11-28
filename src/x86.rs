@@ -77,7 +77,7 @@ pub fn scan_imm_stores(code: &[u8], ip: u64, bitness: u32) -> Vec<ImmStore> {
     stores
 }
 
-fn is_immediate(kind: OpKind) -> bool {
+pub(crate) fn is_immediate(kind: OpKind) -> bool {
     matches!(
         kind,
         OpKind::Immediate8
@@ -92,7 +92,7 @@ fn is_immediate(kind: OpKind) -> bool {
 }
 
 /// iced renvoie le déplacement sous forme non signée : on le ré-étend.
-fn signed_displacement(raw: u64, bitness: u32) -> i64 {
+pub(crate) fn signed_displacement(raw: u64, bitness: u32) -> i64 {
     if bitness == 32 {
         i64::from(raw as u32 as i32)
     } else {
@@ -261,6 +261,22 @@ fn jcc_family(cc: ConditionCode) -> Option<JccFamily> {
         ConditionCode::b | ConditionCode::ae | ConditionCode::be | ConditionCode::a => {
             Some(JccFamily::Unsigned)
         }
+        _ => None,
+    }
+}
+
+/// A readable operator for the comparison a conditional jump's condition
+/// reads (`<`, `<=`, ...), or `None` for one with no simple comparison
+/// reading (`jo`, `jp`, a plain `jmp`, ...). Used by [`crate::recover`] to
+/// describe a branch without pretending to know its exact wording.
+pub(crate) fn condition_symbol(cc: ConditionCode) -> Option<&'static str> {
+    match cc {
+        ConditionCode::e => Some("=="),
+        ConditionCode::ne => Some("!="),
+        ConditionCode::l | ConditionCode::b => Some("<"),
+        ConditionCode::le | ConditionCode::be => Some("<="),
+        ConditionCode::g | ConditionCode::a => Some(">"),
+        ConditionCode::ge | ConditionCode::ae => Some(">="),
         _ => None,
     }
 }

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **`FunctionEditor::recover()`**: a best-effort, annotated pseudo-Rust
+  reconstruction of a function's body. Explicitly not a decompiler — no
+  control-flow reconstruction, no expression inference, no compile
+  guarantee — it renders the constructs ruwrite already understands well
+  (constant stores to a stack slot, comparisons against one, direct calls,
+  returns) as readable lines and leaves everything else as a commented, raw
+  disassembly line. Uses DWARF locals/signature when available; falls back
+  to stack-offset-derived names otherwise. x86 and x86_64 only.
+
 ## v0.4.0
 
 ### Added

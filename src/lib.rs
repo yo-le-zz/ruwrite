@@ -31,7 +31,9 @@
 //!
 //! * [`Executable`] — the entry point. `open`, inspect, queue edits, `commit`.
 //! * [`FunctionEditor`] — returned by [`Executable::function`]: `returns`,
-//!   `disable`, `redirect_to`, `replace_code`, `disassemble`.
+//!   `disable`, `redirect_to`, `replace_code`, `disassemble`, `recover`
+//!   (a best-effort, annotated pseudo-Rust reconstruction — not a
+//!   decompiler).
 //! * [`LocalEditor`] — returned by [`Executable::local`]: rewrite the initial
 //!   value of a local variable.
 //! * [`Value`] — a scalar (`bool`, integers, floats) used for every write.
@@ -64,6 +66,7 @@ mod live;
 mod mutability;
 mod patch;
 mod protect;
+mod recover;
 mod value;
 mod x86;
 

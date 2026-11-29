@@ -21,8 +21,12 @@ type Entry<'a> = gimli::DebuggingInformationEntry<Slice<'a>>;
 pub enum FrameBase {
     /// A plain register, by DWARF number (7 = `rsp`, 6 = `rbp` on x86_64).
     Register(u16),
-    /// The canonical frame address (value of the stack pointer before the call).
-    Cfa,
+    /// The canonical frame address (value of the stack pointer before the
+    /// call) plus a constant addend — `0` for a bare `DW_OP_call_frame_cfa`,
+    /// the compiler's chosen offset for the common `DW_OP_call_frame_cfa;
+    /// DW_OP_consts <n>; DW_OP_plus` form GCC and Clang emit for larger
+    /// frames.
+    Cfa(i64),
     /// Anything else.
     Unknown,
 }
@@ -221,7 +225,35 @@ fn read_function<'a>(
     stack: &[Frame],
     info: &mut DebugInfo,
 ) -> gimli::Result<Scope> {
-    let name = string_attr(dwarf, unit, entry, gimli::DW_AT_name)?.unwrap_or_default();
+    let mut name = string_attr(dwarf, unit, entry, gimli::DW_AT_name)?.unwrap_or_default();
+    let mut linkage = linkage_name(dwarf, unit, entry)?;
+
+    // An out-of-line member definition (C++: a method defined outside its
+    // class/namespace body) carries neither `DW_AT_name` nor
+    // `DW_AT_linkage_name` itself — both are on the declaration DIE it
+    // points back to via `DW_AT_specification` (or `DW_AT_abstract_origin`
+    // for an inlined instance). One hop covers every compiler seen so far.
+    if name.is_empty() && linkage.is_none() {
+        let spec = entry
+            .attr_value(gimli::DW_AT_specification)
+            .or_else(|| entry.attr_value(gimli::DW_AT_abstract_origin));
+        if let Some(AttributeValue::UnitRef(offset)) = spec {
+            if let Ok(decl) = unit.entry(offset) {
+                name = string_attr(dwarf, unit, &decl, gimli::DW_AT_name)?.unwrap_or_default();
+                linkage = linkage_name(dwarf, unit, &decl)?;
+            }
+        }
+    }
+
+    // The linkage name, demangled, already is the fully qualified name (and
+    // is the one `Executable::functions()` reports for the same symbol via
+    // the symbol table) — prefer it over rebuilding a path from the
+    // `DW_TAG_namespace` stack, so the two agree and `local()`/`function()`
+    // can find this function under the name the user actually sees.
+    let full_name = match &linkage {
+        Some(mangled) => crate::demangle::demangle_any(mangled).0,
+        None => qualified(stack, &name),
+    };
 
     let mut ranges = Vec::new();
     let mut iter = dwarf.die_ranges(unit, entry)?;
@@ -235,7 +267,7 @@ fn read_function<'a>(
     // compilateur a quand même gardé le nom pour chaque copie en ligne.
     if ranges.is_empty() {
         if !name.is_empty() && entry.attr_value(gimli::DW_AT_inline).is_some() {
-            info.inlined_only.push(qualified(stack, &name));
+            info.inlined_only.push(full_name);
         }
         return Ok(Scope::Function(None, name));
     }
@@ -245,7 +277,7 @@ fn read_function<'a>(
         None => None,
     };
     info.functions.push(DwFunction {
-        name: qualified(stack, &name),
+        name: full_name,
         frame_base: frame_base(unit, entry)?,
         ranges,
         locals: Vec::new(),
@@ -255,16 +287,53 @@ fn read_function<'a>(
     Ok(Scope::Function(Some(info.functions.len() - 1), name))
 }
 
+/// `DW_AT_linkage_name`, falling back to the older GNU
+/// `DW_AT_MIPS_linkage_name` some compilers still emit.
+fn linkage_name<'a>(
+    dwarf: &Dwarf<'a>,
+    unit: &Unit<'a>,
+    entry: &Entry<'a>,
+) -> gimli::Result<Option<String>> {
+    match string_attr(dwarf, unit, entry, gimli::DW_AT_linkage_name)? {
+        Some(name) => Ok(Some(name)),
+        None => string_attr(dwarf, unit, entry, gimli::DW_AT_MIPS_linkage_name),
+    }
+}
+
+/// Reads `DW_AT_frame_base`. Recognises three shapes: a bare register (one
+/// op), a bare CFA (`DW_OP_call_frame_cfa`, one op), and CFA plus a constant
+/// (`DW_OP_call_frame_cfa; DW_OP_consts <n>; DW_OP_plus`, the form GCC and
+/// Clang emit once a frame is large enough that the frame base isn't the CFA
+/// itself). Anything else is `Unknown` rather than guessed.
 fn frame_base(unit: &Unit<'_>, entry: &Entry<'_>) -> gimli::Result<FrameBase> {
     let Some(AttributeValue::Exprloc(expr)) = entry.attr_value(gimli::DW_AT_frame_base) else {
         return Ok(FrameBase::Unknown);
     };
     let mut ops = expr.operations(unit.encoding());
-    Ok(match ops.next()? {
-        Some(Operation::Register { register }) => FrameBase::Register(register.0),
-        Some(Operation::CallFrameCFA) => FrameBase::Cfa,
-        _ => FrameBase::Unknown,
-    })
+    match ops.next()? {
+        Some(Operation::Register { register }) => {
+            if ops.next()?.is_none() {
+                Ok(FrameBase::Register(register.0))
+            } else {
+                Ok(FrameBase::Unknown)
+            }
+        }
+        Some(Operation::CallFrameCFA) => {
+            let addend = match ops.next()? {
+                None => return Ok(FrameBase::Cfa(0)),
+                Some(Operation::SignedConstant { value }) => Some(value),
+                Some(Operation::UnsignedConstant { value }) => i64::try_from(value).ok(),
+                _ => None,
+            };
+            match (addend, ops.next()?) {
+                (Some(addend), Some(Operation::Plus)) if ops.next()?.is_none() => {
+                    Ok(FrameBase::Cfa(addend))
+                }
+                _ => Ok(FrameBase::Unknown),
+            }
+        }
+        _ => Ok(FrameBase::Unknown),
+    }
 }
 
 fn read_variable<'a>(

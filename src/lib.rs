@@ -58,6 +58,7 @@
 
 mod arch;
 mod code;
+mod demangle;
 mod dwarf;
 mod edit;
 mod error;

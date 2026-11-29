@@ -581,14 +581,19 @@ impl<'a> LocalEditor<'a> {
 }
 
 /// Registre et déplacement de l'emplacement de pile d'une variable.
+///
+/// Pour `Cfa`, on suppose le prologue `push rbp/ebp ; mov rbp/ebp, rsp/esp` :
+/// la CFA (valeur de rsp/esp juste avant le `call`) vaut alors rbp/ebp + 2
+/// mots (l'adresse de retour, puis le rbp/ebp sauvegardé), d'où `+16`/`+8`.
 fn slot_of(local: &DwLocal, base: FrameBase, bitness: u32) -> Option<(iced_x86::Register, i64)> {
     match base {
         FrameBase::Register(number) => {
             Some((x86::frame_register(number, bitness)?, local.frame_offset))
         }
-        // CFA = valeur de rbp/ebp + 2 mots, quand un pointeur de frame existe.
-        FrameBase::Cfa if bitness == 64 => Some((iced_x86::Register::RBP, local.frame_offset - 16)),
-        FrameBase::Cfa => Some((iced_x86::Register::EBP, local.frame_offset - 8)),
+        FrameBase::Cfa(addend) if bitness == 64 => {
+            Some((iced_x86::Register::RBP, local.frame_offset + addend + 16))
+        }
+        FrameBase::Cfa(addend) => Some((iced_x86::Register::EBP, local.frame_offset + addend + 8)),
         FrameBase::Unknown => None,
     }
 }
@@ -701,5 +706,34 @@ mod tests {
         let mut other = store(4, 4);
         other.disp = 0x18;
         assert!(!matches_slot(&other, &l, FrameBase::Register(7), 64));
+    }
+
+    // Regression: `slot_of` once computed the CFA-relative address with the
+    // wrong sign (`frame_offset - 16` instead of `+ 16`), which made every
+    // `Cfa`-based local (the common case for GCC/Clang's `push
+    // rbp; mov rbp, rsp` prologue, as opposed to rustc's usual plain-register
+    // frame base) resolve to the wrong stack slot.
+    #[test]
+    fn cfa_frame_base_resolves_through_the_saved_rbp_and_return_address() {
+        let l = local("int", Class::Signed, 4); // frame_offset = 0x14 = 20
+                                                // 64 bits : CFA = rbp + 16 (le rbp sauvegardé, puis l'adresse de
+                                                // retour). Sans addende, l'adresse est donc rbp + 20 + 16 = rbp + 36.
+        assert_eq!(
+            slot_of(&l, FrameBase::Cfa(0), 64),
+            Some((Register::RBP, 36))
+        );
+        // Avec l'addende « CallFrameCFA; consts -5472; plus » que GCC/Clang
+        // émettent pour un frame plus grand : rbp + 20 - 5472 + 16 = -5436.
+        assert_eq!(
+            slot_of(&l, FrameBase::Cfa(-5472), 64),
+            Some((Register::RBP, -5436))
+        );
+        // 32 bits : CFA = ebp + 8 (ebp sauvegardé + adresse de retour de 4
+        // octets chacun).
+        assert_eq!(
+            slot_of(&l, FrameBase::Cfa(0), 32),
+            Some((Register::EBP, 28))
+        );
+        assert_eq!(slot_of(&l, FrameBase::Unknown, 64), None);
     }
 }

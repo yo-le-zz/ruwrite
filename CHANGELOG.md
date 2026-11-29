@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.4.1
+## v0.5.0
 
 ### Added
 - **`FunctionEditor::recover()`**: a best-effort, annotated pseudo-Rust
@@ -11,6 +11,30 @@
   returns) as readable lines and leaves everything else as a commented, raw
   disassembly line. Uses DWARF locals/signature when available; falls back
   to stack-offset-derived names otherwise. x86 and x86_64 only.
+- **Early support for plain C and C++ binaries**, opened the same way as
+  always with `Executable::open_any` (nothing new to call): function
+  discovery, disassembly, `recover()`, raw byte patching, and — new in this
+  release — local-variable rewriting all work on a C or C++ program compiled
+  with debug info (`-g`), not just Rust. C++ out-of-line method definitions
+  (declared in a class/namespace, defined elsewhere) are resolved through
+  `DW_AT_specification` so they get the same demangled, namespace-qualified
+  name `local()`/`function()` expect. Protection (`#[ruwrite::protect]`)
+  stays Rust-only — it's a Rust proc-macro.
+- **Regression-tested 32-bit x86 and Windows (PE) support.** Both were
+  already structurally there (the whole pipeline goes through the `object`
+  crate's format-agnostic API), but neither had a test actually exercising
+  it; both now do, against a hand-built synthetic ELF32 and PE32+ image,
+  the same way the other architectures in `tests/multiarch.rs` are tested.
+
+### Fixed
+- **Local variables on a `DW_OP_call_frame_cfa`-based frame base resolved to
+  the wrong stack slot** (the common case for GCC/Clang's default `push
+  rbp; mov rbp, rsp` prologue; rustc usually emits a plain register instead,
+  which is why this went unnoticed). The CFA-to-`rbp`/`ebp` arithmetic had
+  its sign backwards, and the `DW_OP_call_frame_cfa; DW_OP_consts <n>;
+  DW_OP_plus` form compilers emit for larger frames was read as a bare CFA,
+  silently dropping the constant. This is also what made C/C++ local
+  rewriting (above) possible at all.
 
 ## v0.4.0
 

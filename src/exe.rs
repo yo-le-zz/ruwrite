@@ -1139,15 +1139,12 @@ fn parse(image: &[u8]) -> Result<Parsed> {
     let mut rust_symbols = false;
     for symbol in file.symbols().chain(file.dynamic_symbols()) {
         let Ok(mangled) = symbol.name() else { continue };
-        if rustc_demangle::try_demangle(mangled).is_ok() {
+        let (name, is_rust_symbol) = crate::demangle::demangle_any(mangled);
+        if is_rust_symbol {
             rust_symbols = true;
         }
         if symbol.kind() == SymbolKind::Data && symbol.size() > 0 && symbol.address() != 0 {
-            data_symbols.push((
-                format!("{:#}", rustc_demangle::demangle(mangled)),
-                symbol.address(),
-                symbol.size(),
-            ));
+            data_symbols.push((name, symbol.address(), symbol.size()));
             continue;
         }
         if symbol.kind() != SymbolKind::Text || symbol.size() == 0 || symbol.address() == 0 {
@@ -1160,7 +1157,7 @@ fn parse(image: &[u8]) -> Result<Parsed> {
             symbol.address()
         };
         functions.push(Function {
-            name: format!("{:#}", rustc_demangle::demangle(mangled)),
+            name,
             mangled: mangled.to_string(),
             address,
             size: symbol.size(),

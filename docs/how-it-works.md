@@ -35,7 +35,14 @@ fails with `BytesMismatch` instead of corrupting a binary.
 | `live.rs` | hot patching through `/proc/<pid>/mem`, ELF load-segment bias |
 | `value.rs` | `Value`: scalar construction, encoding/decoding and range checks |
 | `arch.rs` | architecture, format, byte order |
+| `recover.rs` | best-effort pseudo-Rust reconstruction of a function's body (not a decompiler) |
+| `demangle.rs` | Rust demangling, then Itanium C++ as a fallback — shared by `exe.rs` (symbol table) and `dwarf.rs` (`DW_AT_linkage_name`) so a function's name agrees between the two |
 | `macros/` (`ruwrite-macros` crate) | implementation of `#[ruwrite::protect(..)]`, re-exported by `ruwrite` |
+
+Nothing above is actually Rust-specific except `macros/` (a proc-macro, which
+only Rust has) and the `rustc`-marker check gating `open` (`open_any` skips
+it). A C or C++ binary built with debug info goes through the exact same
+`exe.rs`/`dwarf.rs`/`x86.rs` code.
 
 ## How each edit works
 
@@ -49,6 +56,18 @@ computes the stack slot from DWARF (`DW_OP_fbreg` + frame base), scans the
 function's code for a store of an immediate into exactly that slot with the
 same width, and rewrites the immediate. If several stores match, the line
 table and the declaration line pick the right one.
+
+The frame base (`DW_AT_frame_base`) is read as one of: a plain register
+(`FrameBase::Register`, DWARF register number — rustc's usual choice, e.g.
+`DW_OP_breg7` → `rsp`); the canonical frame address, with an optional
+constant addend (`FrameBase::Cfa(addend)`, from `DW_OP_call_frame_cfa`
+alone, or followed by `DW_OP_consts <n>; DW_OP_plus` — GCC and Clang's usual
+choice, and the one that makes a plain C or C++ build work the same way).
+For `Cfa`, `slot_of` assumes the standard `push rbp/ebp; mov rbp/ebp,
+rsp/esp` prologue, under which the CFA is `rbp + 16` (64-bit: the saved
+`rbp` and the return address, one word each) or `ebp + 8` (32-bit);
+anything else is `FrameBase::Unknown`, which disables local-variable
+editing for that function rather than guessing.
 
 **Mutability** (`mutability`, `make_mut`, `assign_at`). `DW_AT_decl_file` and
 `DW_AT_decl_line` locate the `let` of a variable; `mutability.rs` classifies the

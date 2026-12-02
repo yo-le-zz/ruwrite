@@ -528,6 +528,27 @@ fn type_at<'a>(
             })
         }
         gimli::DW_TAG_array_type => array_type(dwarf, unit, &entry, hops),
+        // `char *` / `const char *`: named uniformly as `*char` regardless of
+        // any `const`/`volatile` on the pointee, so `set_string`/`string_static`
+        // can recognise a C string by name alone, the same way they recognise
+        // a Rust `&str` by its structure name. Any other pointee just gives
+        // `*T` — not acted on specially, but readable in `variables()`.
+        gimli::DW_TAG_pointer_type => {
+            let pointee = match entry.attr_value(gimli::DW_AT_type) {
+                Some(AttributeValue::UnitRef(next)) => Some(type_at(dwarf, unit, next, hops + 1)?),
+                _ => None,
+            };
+            let name = match &pointee {
+                Some(p) if p.name == "char" => "*char".to_string(),
+                Some(p) => format!("*{}", p.name),
+                None => "*void".to_string(),
+            };
+            Ok(ScalarType {
+                name,
+                class: Class::Other,
+                size: byte_size,
+            })
+        }
         _ => Ok(ScalarType {
             name: name.unwrap_or_else(|| "?".into()),
             class: Class::Other,

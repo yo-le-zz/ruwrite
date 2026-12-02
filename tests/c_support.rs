@@ -156,6 +156,41 @@ int main() {
 }
 
 #[test]
+fn a_c_string_literal_static_can_be_read_and_rewritten() {
+    // `const char *greeting = "...";` is a single pointer to NUL-terminated
+    // bytes in `.rodata` — no separate length field like Rust's `&str`, so
+    // the new string is re-terminated with `\0` at its own (shorter or
+    // equal) length instead.
+    let c = compile(
+        "gcc",
+        "c_string_demo",
+        r#"
+#include <stdio.h>
+
+const char *greeting = "Hello, C!";
+
+int main(void) {
+    printf("greeting=%s\n", greeting);
+    return 0;
+}
+"#,
+    );
+    let Some(path) = c.0.clone() else { return };
+
+    let mut exe = Executable::open_any(&path).unwrap();
+    assert_eq!(exe.string_static("greeting").unwrap(), "Hello, C!");
+
+    exe.set_string("greeting", "Bye, C!").unwrap();
+    exe.commit().unwrap();
+
+    let after = Command::new(&path).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&after.stdout).trim(),
+        "greeting=Bye, C!"
+    );
+}
+
+#[test]
 fn a_cpp_out_of_line_static_member_can_be_found_and_rewritten() {
     // `static int counter;` is declared inside the class and defined outside
     // it — the same declaration/definition split as an out-of-line method,

@@ -95,6 +95,28 @@ statics that happen to be present. `peek_*`/`poke_*` then read or queue a
 write at a chosen address directly; `poke_*` queues like every other edit and
 is only written at `commit()`.
 
+**Strings** (`string_static`, `set_string`). A `static`'s own slot never
+holds a string's bytes, only a pointer to them (plus, for Rust's `&str`, a
+separate `length`): `dwarf.rs` names the type `"&str"` (a `DW_TAG_structure_type`
+rustc always calls that, `data_ptr` then `length`, each pointer-sized) or
+`"*char"` (any `DW_TAG_pointer_type` to a `char` base type, `const` or not —
+`*char` regardless, so C's `char *` and `const char *` are found the same
+way). Reading the actual bytes means resolving the pointer field first:
+`Executable::resolve_pointer` reads it directly if it's already a valid,
+non-zero address in the file (a fixed-address build, or a format — PE,
+Mach-O — that stores the real address there to begin with); if it's `0`
+instead — a position-independent (PIE) build, the default for `rustc` and
+most modern toolchains, storing `0` for the loader to fill in with the slide
+applied — it looks up the matching `R_*_RELATIVE`-family dynamic relocation
+(`relative_relocations`, parsed once at `open` time from `object`'s
+`dynamic_relocations()`, ELF only) and uses its addend as the real address
+instead. From there, a C string's length comes from scanning for the next
+`\0`; a Rust `&str`'s comes straight from its `length` field. `set_string`
+requires the replacement to fit in that same length (same rule as every
+other edit) and queues two patches for a Rust `&str` (the bytes, and
+`length`) but one for a C string (the bytes, re-`\0`-terminated at the new
+length).
+
 **Cascade mode** (`LocalEditor::cascade`). Only engages when the value given
 to `set`/`set_all` has a different signedness (`Class::Signed` vs
 `Class::Unsigned`) than the variable's declared type. `x86.rs` then scans the

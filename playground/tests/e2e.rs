@@ -122,6 +122,38 @@ fn rewrites_statics_of_every_kind() {
 }
 
 #[test]
+fn rewrites_a_rust_str_static_in_place() {
+    // `&str` is a fat pointer (`data_ptr`, `length`): the bytes actually live
+    // elsewhere (`.rodata`), reached through `data_ptr` — which a PIE build
+    // (the default) stores as `0`, resolved instead through a
+    // `R_X86_64_RELATIVE` relocation. `length` lives in the static's own
+    // slot and is just a same-size integer rewrite, same as everything else.
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    assert_eq!(exe.string_static("GREETING").unwrap(), "Hello, world!");
+
+    exe.set_string("GREETING", "Bye!").unwrap();
+    // Two patches: the string bytes themselves, and `&str`'s `length` field
+    // (now 4, not 13) in the static's own slot.
+    assert_eq!(exe.commit().unwrap().patches, 2);
+    assert_eq!(t.run()["greeting"], "Bye!");
+}
+
+#[test]
+fn a_string_that_does_not_fit_in_its_old_slot_is_refused() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    assert!(matches!(
+        exe.set_string("GREETING", "this is far too long to fit in place"),
+        Err(Error::ValueOutOfRange { .. })
+    ));
+    assert!(matches!(
+        exe.set_string("LIMIT", "nope"),
+        Err(Error::TypeMismatch { .. })
+    ));
+}
+
+#[test]
 fn rejects_values_that_do_not_fit() {
     let t = Copy::of(TARGET);
     let mut exe = t.open();

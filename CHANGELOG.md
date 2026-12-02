@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.5.2
+
+### Added
+- **`string_static` / `set_string`: rewriting string literals in place.**
+  Extends same-size-or-shorter rewriting to the one widely-used type it
+  didn't cover yet — a `static`'s own slot never held the string's bytes to
+  begin with, only a pointer to them (plus, for a Rust `&str`, a separate
+  length):
+  - Rust `&str`: a fat pointer (`data_ptr`, `length`). The bytes are patched
+    in place (`.rodata`, usually) and `length` is updated in the static's
+    own slot — still a same-size integer rewrite, like everything else.
+  - C/C++ `char *` / `const char *`: a single pointer to NUL-terminated
+    bytes. The new string is simply re-terminated with `\0` at its own
+    (shorter or equal) length.
+  - Both need the string's current bytes to be found first, which on a
+    position-independent (PIE) executable — the default for `rustc` and
+    most modern C/C++ toolchains — means resolving a pointer that the file
+    stores as `0`, filled in by the loader at run time: ruwrite now reads
+    the matching `R_*_RELATIVE` dynamic relocation to get the real address
+    instead (x86, x86_64, aarch64, arm and RISC-V). A fixed-address build,
+    and formats that store the real address directly (PE, Mach-O), don't
+    need this and just work.
+  - Statics only for this release; a `&str`/`char *` *local* variable isn't
+    supported yet.
+
 ## v0.5.1
 
 ### Added

@@ -119,6 +119,7 @@ two don't match the variable's own type (see
 |------|--------|
 | `exe.set_static("NAME", Value::i32(5))` | new value of a scalar `static` (width and signedness taken from the variable) |
 | `exe.set_static_bytes("NAME", b"...")` | new contents of a `static` of any type (arrays, structs) |
+| `exe.string_static("NAME")` / `exe.set_string("NAME", "...")` | current value / new value of a `&str` or `char *` `static`, by name — same or shorter only (see below) |
 | `exe.local("fn", "var")?.set(Value::u8(2))` | initial value of a local variable |
 | `exe.local("fn", "var")?.cascade().set(..)` | same, and also flips comparisons that no longer match the new signedness (see below) |
 | `exe.local("fn", "var")?.assign_at(addr, Value::i32(7))` | new assignment inserted in freed space; only for `mut` variables (see below) |
@@ -131,6 +132,20 @@ two don't match the variable's own type (see
 | `exe.peek_i32(addr)` / `exe.poke_i32(addr, Value::i32(5))` (and `_bool`, `_i8`..`_i64`, `_u8`..`_u64`, `_f32`, `_f64`) | read / queue-write one scalar at a known address, no DWARF needed |
 
 `exe.pending()` lists the queued edits, `exe.discard()` drops them.
+
+`set_string` is a named alternative to `replace_bytes` for a `static`
+holding a string: unlike `replace_bytes`, it finds the current bytes itself
+(following the pointer, which on a position-independent build is stored as
+`0` and resolved through a relocation instead — see
+[Limitations](#limitations-read-this)) and accepts a **shorter**
+replacement, not just an equal-length one — updating a Rust `&str`'s
+`length` field or a C string's `\0` terminator to match.
+
+```rust
+let mut exe = ruwrite::Executable::open("path/to/program")?;
+exe.set_string("GREETING", "Bye!")?;   // static GREETING: &str = "Hello, world!"
+exe.commit()?;
+```
 
 ### 4. Validate
 
@@ -279,6 +294,11 @@ let mut exe = ruwrite::Executable::open_any("path/to/a.out")?;
 exe.set_static("ns::Thing::counter", ruwrite::Value::i32(999))?;
 exe.commit()?;
 ```
+
+`set_string`/`string_static` (above) work on a C string too — `const char
+*greeting = "...";` is recognised and rewritten the same way as a Rust
+`&str`, just without a separate length field to update (a C string is
+re-terminated with `\0` instead).
 
 What doesn't carry over: **protection** (`#[ruwrite::protect]`) is a Rust
 proc-macro, so it has no equivalent here; overloaded C++ functions are not
@@ -440,6 +460,12 @@ has honest limits:
   Virus & threat protection → Ransomware protection, if you hit this.
 - Code generation (`returns`, `disable`, `redirect_to`) covers x86, x86_64 and
   aarch64. Elsewhere use `replace_code` with your own bytes.
+- **`set_string`/`string_static`** only handle `static`s (not yet a local
+  variable), and the replacement must fit in the old string's byte length —
+  same rule as everything else. Resolving the pointer on a
+  position-independent build needs a `R_*_RELATIVE` relocation entry, read
+  for x86, x86_64, aarch64, arm and RISC-V; elsewhere (or if none is found)
+  it's reported as an unresolvable address rather than guessed.
 
 Use it on programs you own or are allowed to modify.
 

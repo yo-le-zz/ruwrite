@@ -229,18 +229,21 @@ fn read_function<'a>(
     let mut linkage = linkage_name(dwarf, unit, entry)?;
 
     // An out-of-line member definition (C++: a method defined outside its
-    // class/namespace body) carries neither `DW_AT_name` nor
-    // `DW_AT_linkage_name` itself — both are on the declaration DIE it
-    // points back to via `DW_AT_specification` (or `DW_AT_abstract_origin`
-    // for an inlined instance). One hop covers every compiler seen so far.
+    // class/namespace body) carries neither `DW_AT_name`, `DW_AT_linkage_name`
+    // nor (also seen empirically) its return type's `DW_AT_type` — all three
+    // are on the declaration DIE it points back to via `DW_AT_specification`
+    // (or `DW_AT_abstract_origin` for an inlined instance). One hop covers
+    // every compiler seen so far. `decl` is kept for the return type below.
+    let mut decl: Option<Entry<'a>> = None;
     if name.is_empty() && linkage.is_none() {
         let spec = entry
             .attr_value(gimli::DW_AT_specification)
             .or_else(|| entry.attr_value(gimli::DW_AT_abstract_origin));
         if let Some(AttributeValue::UnitRef(offset)) = spec {
-            if let Ok(decl) = unit.entry(offset) {
-                name = string_attr(dwarf, unit, &decl, gimli::DW_AT_name)?.unwrap_or_default();
-                linkage = linkage_name(dwarf, unit, &decl)?;
+            if let Ok(found) = unit.entry(offset) {
+                name = string_attr(dwarf, unit, &found, gimli::DW_AT_name)?.unwrap_or_default();
+                linkage = linkage_name(dwarf, unit, &found)?;
+                decl = Some(found);
             }
         }
     }
@@ -272,9 +275,31 @@ fn read_function<'a>(
         return Ok(Scope::Function(None, name));
     }
 
-    let ret = match entry.attr_value(gimli::DW_AT_type) {
-        Some(_) => Some(describe_type(dwarf, unit, entry)?),
-        None => None,
+    let ret = if entry.attr_value(gimli::DW_AT_type).is_some() {
+        Some(describe_type(dwarf, unit, entry)?)
+    } else {
+        // Not found directly, and not yet looked up above (a name/linkage
+        // that *was* present directly would have skipped that lookup):
+        // one more attempt, purely for the type this time.
+        let found = match &decl {
+            Some(found) => Some(found),
+            None => match entry
+                .attr_value(gimli::DW_AT_specification)
+                .or_else(|| entry.attr_value(gimli::DW_AT_abstract_origin))
+            {
+                Some(AttributeValue::UnitRef(offset)) => {
+                    decl = unit.entry(offset).ok();
+                    decl.as_ref()
+                }
+                _ => None,
+            },
+        };
+        match found {
+            Some(found) if found.attr_value(gimli::DW_AT_type).is_some() => {
+                Some(describe_type(dwarf, unit, found)?)
+            }
+            _ => None,
+        }
     };
     info.functions.push(DwFunction {
         name: full_name,
@@ -343,9 +368,34 @@ fn read_variable<'a>(
     stack: &[Frame],
     info: &mut DebugInfo,
 ) -> gimli::Result<()> {
-    let Some(name) = string_attr(dwarf, unit, entry, gimli::DW_AT_name)? else {
+    let mut name = string_attr(dwarf, unit, entry, gimli::DW_AT_name)?.unwrap_or_default();
+    let mut linkage = linkage_name(dwarf, unit, entry)?;
+
+    // Same split as an out-of-line method (see `read_function`): a C++
+    // static data member defined outside its class (`int Thing::counter =
+    // 42;`) is a declaration DIE nested in the class, with the name AND the
+    // type, and a separate top-level definition DIE with the address,
+    // carrying neither — only `DW_AT_specification` pointing back to the
+    // declaration. `decl` is kept so the type can be read from it too.
+    let mut decl: Option<Entry<'a>> = None;
+    if name.is_empty() && linkage.is_none() {
+        if let Some(AttributeValue::UnitRef(offset)) = entry.attr_value(gimli::DW_AT_specification)
+        {
+            if let Ok(found) = unit.entry(offset) {
+                name = string_attr(dwarf, unit, &found, gimli::DW_AT_name)?.unwrap_or_default();
+                linkage = linkage_name(dwarf, unit, &found)?;
+                decl = Some(found);
+            }
+        }
+    }
+    if name.is_empty() && linkage.is_none() {
         return Ok(());
+    }
+    let full_name = match &linkage {
+        Some(mangled) => crate::demangle::demangle_any(mangled).0,
+        None => qualified(stack, &name),
     };
+
     let Some(AttributeValue::Exprloc(expr)) = entry.attr_value(gimli::DW_AT_location) else {
         return Ok(());
     };
@@ -357,9 +407,14 @@ fn read_variable<'a>(
 
     match first {
         Some(Operation::Address { address }) => {
-            let ty = describe_type(dwarf, unit, entry)?;
+            let ty = match &decl {
+                Some(decl) if entry.attr_value(gimli::DW_AT_type).is_none() => {
+                    describe_type(dwarf, unit, decl)?
+                }
+                _ => describe_type(dwarf, unit, entry)?,
+            };
             info.statics.push(DwStatic {
-                name: qualified(stack, &name),
+                name: full_name,
                 address,
                 ty,
             });

@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.5.1
+
+### Added
+- **C++ static data members defined out-of-line** (`int Thing::counter = 42;`,
+  outside the class body — the normal way to define one) are now found by
+  `exe.variables()` and writable with `set_static()`. The definition DIE
+  carries the address but, like an out-of-line method, neither its name nor
+  its type — both are only on the declaration inside the class, resolved the
+  same way through `DW_AT_specification`.
+
+### Fixed
+- **An out-of-line C++ method's return type was always unknown** (`recover()`
+  showed no `-> T`, and anything keying off it would have seen `None`): the
+  definition DIE doesn't carry `DW_AT_type` either, only the declaration
+  does. Same root cause as the static-member fix above, caught by extending
+  the out-of-line-method test added in v0.5.0 to actually check the
+  recovered signature instead of just the function's name.
+
 ## v0.5.0
 
 ### Added

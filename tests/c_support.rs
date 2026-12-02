@@ -134,15 +134,69 @@ int main() {
     );
     let Some(path) = cpp.0.clone() else { return };
 
-    let exe = Executable::open_any(&path).unwrap();
+    let mut exe = Executable::open_any(&path).unwrap();
     let names: Vec<_> = exe.functions().iter().map(|f| f.name.clone()).collect();
     assert!(
         names.iter().any(|n| n == "demo::compute"),
         "expected a demangled, namespace-qualified name among {names:?}"
+    );
+    // The out-of-line definition's return type is on the *declaration* DIE,
+    // not the definition — `recover()` resolving it is the same
+    // decl-fallback this test is really about, exercised a second way.
+    let recovered = exe.function("demo::compute").unwrap().recover().unwrap();
+    assert!(
+        recovered.starts_with("fn demo::compute() -> int"),
+        "{recovered}"
     );
     drop(exe);
 
     let (before, after) = rewrite_and_run(&path, "demo::compute", "a", Value::i32(100));
     assert_eq!(before, "compute=7");
     assert_eq!(after, "compute=104");
+}
+
+#[test]
+fn a_cpp_out_of_line_static_member_can_be_found_and_rewritten() {
+    // `static int counter;` is declared inside the class and defined outside
+    // it — the same declaration/definition split as an out-of-line method,
+    // but for `DW_TAG_variable`: the definition DIE has the address but
+    // neither the name nor the type, both only on the declaration.
+    let cpp = compile(
+        "g++",
+        "cpp_static_demo",
+        r#"
+#include <cstdio>
+
+namespace demo {
+    class Thing {
+    public:
+        static int counter;
+    };
+    int Thing::counter = 42;
+}
+
+int main() {
+    printf("counter=%d\n", demo::Thing::counter);
+    return 0;
+}
+"#,
+    );
+    let Some(path) = cpp.0.clone() else { return };
+
+    let before = Command::new(&path).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&before.stdout).trim(), "counter=42");
+
+    let mut exe = Executable::open_any(&path).unwrap();
+    let statics: Vec<_> = exe.variables().unwrap();
+    let counter = statics
+        .iter()
+        .find(|v| v.name == "demo::Thing::counter")
+        .unwrap_or_else(|| panic!("counter not found among {statics:?}"));
+    assert_eq!(counter.ty, "int");
+    exe.set_static("demo::Thing::counter", Value::i32(999))
+        .unwrap();
+    exe.commit().unwrap();
+
+    let after = Command::new(&path).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&after.stdout).trim(), "counter=999");
 }

@@ -268,16 +268,24 @@ exe.commit()?;
 
 Function discovery, disassembly, `recover()`, raw byte patching and
 local-variable rewriting all work. C++ names are demangled (Itanium ABI)
-and an out-of-line method definition — declared in its class or namespace,
-defined elsewhere, as most non-trivial C++ code is — is resolved to the
-same namespace-qualified name (`ns::Type::method`) the symbol table reports,
-so `local()`/`function()` find it under the name you'd expect. What doesn't
-carry over: **protection** (`#[ruwrite::protect]`) is a Rust proc-macro, so
-it has no equivalent here; overloaded C++ functions are not distinguished by
-parameter types (the last one found by that name wins — avoid overloading
-a function you intend to rewrite); and cascade mode's "the rest of the
-function" reasoning is exactly as narrow as it is for Rust (see
-[above](#cascade-mode-keeping-the-rest-of-the-function-consistent)).
+and an out-of-line definition — a method or a `static` data member,
+declared in its class or namespace and defined elsewhere, as most
+non-trivial C++ code is — is resolved to the same namespace-qualified name
+(`ns::Type::member`) the symbol table reports, type included, so
+`local()`/`function()`/`set_static()` find it under the name you'd expect:
+
+```rust
+let mut exe = ruwrite::Executable::open_any("path/to/a.out")?;
+exe.set_static("ns::Thing::counter", ruwrite::Value::i32(999))?;
+exe.commit()?;
+```
+
+What doesn't carry over: **protection** (`#[ruwrite::protect]`) is a Rust
+proc-macro, so it has no equivalent here; overloaded C++ functions are not
+distinguished by parameter types (the last one found by that name wins —
+avoid overloading a function you intend to rewrite); and cascade mode's
+"the rest of the function" reasoning is exactly as narrow as it is for Rust
+(see [above](#cascade-mode-keeping-the-rest-of-the-function-consistent)).
 
 ## Protecting your program
 

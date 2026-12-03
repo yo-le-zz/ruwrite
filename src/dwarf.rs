@@ -21,8 +21,12 @@ type Entry<'a> = gimli::DebuggingInformationEntry<Slice<'a>>;
 pub enum FrameBase {
     /// A plain register, by DWARF number (7 = `rsp`, 6 = `rbp` on x86_64).
     Register(u16),
-    /// The canonical frame address (value of the stack pointer before the call).
-    Cfa,
+    /// The canonical frame address (value of the stack pointer before the
+    /// call) plus a constant addend — `0` for a bare `DW_OP_call_frame_cfa`,
+    /// the compiler's chosen offset for the common `DW_OP_call_frame_cfa;
+    /// DW_OP_consts <n>; DW_OP_plus` form GCC and Clang emit for larger
+    /// frames.
+    Cfa(i64),
     /// Anything else.
     Unknown,
 }
@@ -221,7 +225,38 @@ fn read_function<'a>(
     stack: &[Frame],
     info: &mut DebugInfo,
 ) -> gimli::Result<Scope> {
-    let name = string_attr(dwarf, unit, entry, gimli::DW_AT_name)?.unwrap_or_default();
+    let mut name = string_attr(dwarf, unit, entry, gimli::DW_AT_name)?.unwrap_or_default();
+    let mut linkage = linkage_name(dwarf, unit, entry)?;
+
+    // An out-of-line member definition (C++: a method defined outside its
+    // class/namespace body) carries neither `DW_AT_name`, `DW_AT_linkage_name`
+    // nor (also seen empirically) its return type's `DW_AT_type` — all three
+    // are on the declaration DIE it points back to via `DW_AT_specification`
+    // (or `DW_AT_abstract_origin` for an inlined instance). One hop covers
+    // every compiler seen so far. `decl` is kept for the return type below.
+    let mut decl: Option<Entry<'a>> = None;
+    if name.is_empty() && linkage.is_none() {
+        let spec = entry
+            .attr_value(gimli::DW_AT_specification)
+            .or_else(|| entry.attr_value(gimli::DW_AT_abstract_origin));
+        if let Some(AttributeValue::UnitRef(offset)) = spec {
+            if let Ok(found) = unit.entry(offset) {
+                name = string_attr(dwarf, unit, &found, gimli::DW_AT_name)?.unwrap_or_default();
+                linkage = linkage_name(dwarf, unit, &found)?;
+                decl = Some(found);
+            }
+        }
+    }
+
+    // The linkage name, demangled, already is the fully qualified name (and
+    // is the one `Executable::functions()` reports for the same symbol via
+    // the symbol table) — prefer it over rebuilding a path from the
+    // `DW_TAG_namespace` stack, so the two agree and `local()`/`function()`
+    // can find this function under the name the user actually sees.
+    let full_name = match &linkage {
+        Some(mangled) => crate::demangle::demangle_any(mangled).0,
+        None => qualified(stack, &name),
+    };
 
     let mut ranges = Vec::new();
     let mut iter = dwarf.die_ranges(unit, entry)?;
@@ -235,17 +270,39 @@ fn read_function<'a>(
     // compilateur a quand même gardé le nom pour chaque copie en ligne.
     if ranges.is_empty() {
         if !name.is_empty() && entry.attr_value(gimli::DW_AT_inline).is_some() {
-            info.inlined_only.push(qualified(stack, &name));
+            info.inlined_only.push(full_name);
         }
         return Ok(Scope::Function(None, name));
     }
 
-    let ret = match entry.attr_value(gimli::DW_AT_type) {
-        Some(_) => Some(describe_type(dwarf, unit, entry)?),
-        None => None,
+    let ret = if entry.attr_value(gimli::DW_AT_type).is_some() {
+        Some(describe_type(dwarf, unit, entry)?)
+    } else {
+        // Not found directly, and not yet looked up above (a name/linkage
+        // that *was* present directly would have skipped that lookup):
+        // one more attempt, purely for the type this time.
+        let found = match &decl {
+            Some(found) => Some(found),
+            None => match entry
+                .attr_value(gimli::DW_AT_specification)
+                .or_else(|| entry.attr_value(gimli::DW_AT_abstract_origin))
+            {
+                Some(AttributeValue::UnitRef(offset)) => {
+                    decl = unit.entry(offset).ok();
+                    decl.as_ref()
+                }
+                _ => None,
+            },
+        };
+        match found {
+            Some(found) if found.attr_value(gimli::DW_AT_type).is_some() => {
+                Some(describe_type(dwarf, unit, found)?)
+            }
+            _ => None,
+        }
     };
     info.functions.push(DwFunction {
-        name: qualified(stack, &name),
+        name: full_name,
         frame_base: frame_base(unit, entry)?,
         ranges,
         locals: Vec::new(),
@@ -255,16 +312,53 @@ fn read_function<'a>(
     Ok(Scope::Function(Some(info.functions.len() - 1), name))
 }
 
+/// `DW_AT_linkage_name`, falling back to the older GNU
+/// `DW_AT_MIPS_linkage_name` some compilers still emit.
+fn linkage_name<'a>(
+    dwarf: &Dwarf<'a>,
+    unit: &Unit<'a>,
+    entry: &Entry<'a>,
+) -> gimli::Result<Option<String>> {
+    match string_attr(dwarf, unit, entry, gimli::DW_AT_linkage_name)? {
+        Some(name) => Ok(Some(name)),
+        None => string_attr(dwarf, unit, entry, gimli::DW_AT_MIPS_linkage_name),
+    }
+}
+
+/// Reads `DW_AT_frame_base`. Recognises three shapes: a bare register (one
+/// op), a bare CFA (`DW_OP_call_frame_cfa`, one op), and CFA plus a constant
+/// (`DW_OP_call_frame_cfa; DW_OP_consts <n>; DW_OP_plus`, the form GCC and
+/// Clang emit once a frame is large enough that the frame base isn't the CFA
+/// itself). Anything else is `Unknown` rather than guessed.
 fn frame_base(unit: &Unit<'_>, entry: &Entry<'_>) -> gimli::Result<FrameBase> {
     let Some(AttributeValue::Exprloc(expr)) = entry.attr_value(gimli::DW_AT_frame_base) else {
         return Ok(FrameBase::Unknown);
     };
     let mut ops = expr.operations(unit.encoding());
-    Ok(match ops.next()? {
-        Some(Operation::Register { register }) => FrameBase::Register(register.0),
-        Some(Operation::CallFrameCFA) => FrameBase::Cfa,
-        _ => FrameBase::Unknown,
-    })
+    match ops.next()? {
+        Some(Operation::Register { register }) => {
+            if ops.next()?.is_none() {
+                Ok(FrameBase::Register(register.0))
+            } else {
+                Ok(FrameBase::Unknown)
+            }
+        }
+        Some(Operation::CallFrameCFA) => {
+            let addend = match ops.next()? {
+                None => return Ok(FrameBase::Cfa(0)),
+                Some(Operation::SignedConstant { value }) => Some(value),
+                Some(Operation::UnsignedConstant { value }) => i64::try_from(value).ok(),
+                _ => None,
+            };
+            match (addend, ops.next()?) {
+                (Some(addend), Some(Operation::Plus)) if ops.next()?.is_none() => {
+                    Ok(FrameBase::Cfa(addend))
+                }
+                _ => Ok(FrameBase::Unknown),
+            }
+        }
+        _ => Ok(FrameBase::Unknown),
+    }
 }
 
 fn read_variable<'a>(
@@ -274,9 +368,34 @@ fn read_variable<'a>(
     stack: &[Frame],
     info: &mut DebugInfo,
 ) -> gimli::Result<()> {
-    let Some(name) = string_attr(dwarf, unit, entry, gimli::DW_AT_name)? else {
+    let mut name = string_attr(dwarf, unit, entry, gimli::DW_AT_name)?.unwrap_or_default();
+    let mut linkage = linkage_name(dwarf, unit, entry)?;
+
+    // Same split as an out-of-line method (see `read_function`): a C++
+    // static data member defined outside its class (`int Thing::counter =
+    // 42;`) is a declaration DIE nested in the class, with the name AND the
+    // type, and a separate top-level definition DIE with the address,
+    // carrying neither — only `DW_AT_specification` pointing back to the
+    // declaration. `decl` is kept so the type can be read from it too.
+    let mut decl: Option<Entry<'a>> = None;
+    if name.is_empty() && linkage.is_none() {
+        if let Some(AttributeValue::UnitRef(offset)) = entry.attr_value(gimli::DW_AT_specification)
+        {
+            if let Ok(found) = unit.entry(offset) {
+                name = string_attr(dwarf, unit, &found, gimli::DW_AT_name)?.unwrap_or_default();
+                linkage = linkage_name(dwarf, unit, &found)?;
+                decl = Some(found);
+            }
+        }
+    }
+    if name.is_empty() && linkage.is_none() {
         return Ok(());
+    }
+    let full_name = match &linkage {
+        Some(mangled) => crate::demangle::demangle_any(mangled).0,
+        None => qualified(stack, &name),
     };
+
     let Some(AttributeValue::Exprloc(expr)) = entry.attr_value(gimli::DW_AT_location) else {
         return Ok(());
     };
@@ -288,9 +407,14 @@ fn read_variable<'a>(
 
     match first {
         Some(Operation::Address { address }) => {
-            let ty = describe_type(dwarf, unit, entry)?;
+            let ty = match &decl {
+                Some(decl) if entry.attr_value(gimli::DW_AT_type).is_none() => {
+                    describe_type(dwarf, unit, decl)?
+                }
+                _ => describe_type(dwarf, unit, entry)?,
+            };
             info.statics.push(DwStatic {
-                name: qualified(stack, &name),
+                name: full_name,
                 address,
                 ty,
             });
@@ -356,6 +480,7 @@ fn unknown_type() -> ScalarType {
         name: "?".into(),
         class: Class::Other,
         size: 0,
+        variants: Vec::new(),
     }
 }
 
@@ -389,9 +514,13 @@ fn type_at<'a>(
                 Some(AttributeValue::Encoding(enc)) => match enc {
                     gimli::DW_ATE_boolean => Class::Bool,
                     gimli::DW_ATE_signed | gimli::DW_ATE_signed_char => Class::Signed,
-                    gimli::DW_ATE_unsigned | gimli::DW_ATE_unsigned_char | gimli::DW_ATE_UTF => {
-                        Class::Unsigned
-                    }
+                    gimli::DW_ATE_unsigned | gimli::DW_ATE_unsigned_char => Class::Unsigned,
+                    // Rust's `char` (always 4 bytes, DW_ATE_UTF). A narrower
+                    // `DW_ATE_UTF` (`char16_t`, UTF-16 code units, ...) isn't
+                    // a Unicode scalar value by itself, so it's left as a
+                    // plain unsigned integer rather than validated as one.
+                    gimli::DW_ATE_UTF if byte_size == 4 => Class::Char,
+                    gimli::DW_ATE_UTF => Class::Unsigned,
                     gimli::DW_ATE_float => Class::Float,
                     _ => Class::Other,
                 },
@@ -401,15 +530,84 @@ fn type_at<'a>(
                 name: name.unwrap_or_else(|| "?".into()),
                 class,
                 size: byte_size,
+                variants: Vec::new(),
             })
         }
         gimli::DW_TAG_array_type => array_type(dwarf, unit, &entry, hops),
+        // A fieldless (C-like) enum: Rust's `enum Color { Red, Green }` (with
+        // or without an explicit `#[repr]`) and a C/C++ `enum`/`enum class`
+        // both come through as this, with one `DW_TAG_enumerator` child per
+        // named value. `set_enum`/`enum_static` use `variants` to only ever
+        // write a discriminant that's actually one of them.
+        gimli::DW_TAG_enumeration_type => {
+            let variants = enumerator_variants(dwarf, unit, &entry)?;
+            Ok(ScalarType {
+                name: name.unwrap_or_else(|| "?".into()),
+                class: Class::Other,
+                size: byte_size,
+                variants,
+            })
+        }
+        // `char *` / `const char *`: named uniformly as `*char` regardless of
+        // any `const`/`volatile` on the pointee, so `set_string`/`string_static`
+        // can recognise a C string by name alone, the same way they recognise
+        // a Rust `&str` by its structure name. Any other pointee just gives
+        // `*T` — not acted on specially, but readable in `variables()`.
+        gimli::DW_TAG_pointer_type => {
+            let pointee = match entry.attr_value(gimli::DW_AT_type) {
+                Some(AttributeValue::UnitRef(next)) => Some(type_at(dwarf, unit, next, hops + 1)?),
+                _ => None,
+            };
+            let name = match &pointee {
+                Some(p) if p.name == "char" => "*char".to_string(),
+                Some(p) => format!("*{}", p.name),
+                None => "*void".to_string(),
+            };
+            Ok(ScalarType {
+                name,
+                class: Class::Other,
+                size: byte_size,
+                variants: Vec::new(),
+            })
+        }
         _ => Ok(ScalarType {
             name: name.unwrap_or_else(|| "?".into()),
             class: Class::Other,
             size: byte_size,
+            variants: Vec::new(),
         }),
     }
+}
+
+/// Every `DW_TAG_enumerator` child of a `DW_TAG_enumeration_type` entry:
+/// its name and `DW_AT_const_value`, in declaration order.
+fn enumerator_variants<'a>(
+    dwarf: &Dwarf<'a>,
+    unit: &Unit<'a>,
+    entry: &Entry<'a>,
+) -> gimli::Result<Vec<crate::value::EnumVariant>> {
+    let mut variants = Vec::new();
+    let mut cursor = unit.entries_at_offset(entry.offset())?;
+    cursor.next_dfs()?; // l'entrée de l'énumération elle-même
+    while let Some(child) = cursor.next_dfs()? {
+        if child.depth() <= 0 {
+            break;
+        }
+        if child.tag() != gimli::DW_TAG_enumerator {
+            continue;
+        }
+        let Some(name) = string_attr(dwarf, unit, child, gimli::DW_AT_name)? else {
+            continue;
+        };
+        let value = match child.attr_value(gimli::DW_AT_const_value) {
+            Some(AttributeValue::Sdata(v)) => v as i128,
+            Some(AttributeValue::Udata(v)) => v as i128,
+            Some(other) => other.udata_value().map(|v| v as i128).unwrap_or(0),
+            None => continue,
+        };
+        variants.push(crate::value::EnumVariant { name, value });
+    }
+    Ok(variants)
 }
 
 /// `[T; N]` : taille = taille de T × N (une seule dimension, comme rustc).
@@ -450,6 +648,7 @@ fn array_type<'a>(
         name: format!("[{}; {count}]", element.name),
         class: Class::Other,
         size: element.size * count,
+        variants: Vec::new(),
     })
 }
 

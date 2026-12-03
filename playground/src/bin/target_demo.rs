@@ -10,6 +10,19 @@ static LIMIT: i32 = 10;
 static RATIO: f64 = 1.5;
 static BANNER: [u8; 5] = *b"hello";
 static SMALL: u8 = 7;
+static GREETING: &str = "Hello, world!";
+static LETTER: char = 'A';
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+#[allow(dead_code)]
+enum Color {
+    Red = 0,
+    Green = 1,
+    Blue = 2,
+}
+
+static COLOR: Color = Color::Green;
 
 #[protect(protected)]
 static SECRET: i32 = 1234;
@@ -118,6 +131,16 @@ fn main() {
     println!("ratio={}", black_box(&RATIO));
     println!("banner={}", String::from_utf8_lossy(black_box(&BANNER)));
     println!("small={}", black_box(&SMALL));
+    println!("greeting={}", black_box(GREETING));
+    println!("letter={}", black_box(LETTER));
+    println!(
+        "color={}",
+        match black_box(COLOR) {
+            Color::Red => "Red",
+            Color::Green => "Green",
+            Color::Blue => "Blue",
+        }
+    );
     println!("compute={}", compute());
     println!("small_local={}", small_local());
     println!("counter={}", counter());

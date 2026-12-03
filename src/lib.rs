@@ -58,6 +58,7 @@
 
 mod arch;
 mod code;
+mod demangle;
 mod dwarf;
 mod edit;
 mod error;
@@ -81,7 +82,7 @@ pub use mutability::Mutability;
 pub use patch::Patch;
 pub use protect::{Protection, ProtectionMode, ProtectionTarget};
 pub use ruwrite_macros::protect;
-pub use value::{Class, ScalarType, Value};
+pub use value::{Class, EnumVariant, ScalarType, Value};
 
 /// Declares the **whole executable** as protected: `ruwrite` refuses every
 /// edit, whatever it targets. For one function or `static`, use

@@ -35,7 +35,14 @@ fails with `BytesMismatch` instead of corrupting a binary.
 | `live.rs` | hot patching through `/proc/<pid>/mem`, ELF load-segment bias |
 | `value.rs` | `Value`: scalar construction, encoding/decoding and range checks |
 | `arch.rs` | architecture, format, byte order |
+| `recover.rs` | best-effort pseudo-Rust reconstruction of a function's body (not a decompiler) |
+| `demangle.rs` | Rust demangling, then Itanium C++ as a fallback — shared by `exe.rs` (symbol table) and `dwarf.rs` (`DW_AT_linkage_name`) so a function's name agrees between the two |
 | `macros/` (`ruwrite-macros` crate) | implementation of `#[ruwrite::protect(..)]`, re-exported by `ruwrite` |
+
+Nothing above is actually Rust-specific except `macros/` (a proc-macro, which
+only Rust has) and the `rustc`-marker check gating `open` (`open_any` skips
+it). A C or C++ binary built with debug info goes through the exact same
+`exe.rs`/`dwarf.rs`/`x86.rs` code.
 
 ## How each edit works
 
@@ -49,6 +56,18 @@ computes the stack slot from DWARF (`DW_OP_fbreg` + frame base), scans the
 function's code for a store of an immediate into exactly that slot with the
 same width, and rewrites the immediate. If several stores match, the line
 table and the declaration line pick the right one.
+
+The frame base (`DW_AT_frame_base`) is read as one of: a plain register
+(`FrameBase::Register`, DWARF register number — rustc's usual choice, e.g.
+`DW_OP_breg7` → `rsp`); the canonical frame address, with an optional
+constant addend (`FrameBase::Cfa(addend)`, from `DW_OP_call_frame_cfa`
+alone, or followed by `DW_OP_consts <n>; DW_OP_plus` — GCC and Clang's usual
+choice, and the one that makes a plain C or C++ build work the same way).
+For `Cfa`, `slot_of` assumes the standard `push rbp/ebp; mov rbp/ebp,
+rsp/esp` prologue, under which the CFA is `rbp + 16` (64-bit: the saved
+`rbp` and the return address, one word each) or `ebp + 8` (32-bit);
+anything else is `FrameBase::Unknown`, which disables local-variable
+editing for that function rather than guessing.
 
 **Mutability** (`mutability`, `make_mut`, `assign_at`). `DW_AT_decl_file` and
 `DW_AT_decl_line` locate the `let` of a variable; `mutability.rs` classifies the
@@ -75,6 +94,47 @@ address it occurs at, cross-referenced against the symbol table and any DWARF
 statics that happen to be present. `peek_*`/`poke_*` then read or queue a
 write at a chosen address directly; `poke_*` queues like every other edit and
 is only written at `commit()`.
+
+**Strings** (`string_static`, `set_string`). A `static`'s own slot never
+holds a string's bytes, only a pointer to them (plus, for Rust's `&str`, a
+separate `length`): `dwarf.rs` names the type `"&str"` (a `DW_TAG_structure_type`
+rustc always calls that, `data_ptr` then `length`, each pointer-sized) or
+`"*char"` (any `DW_TAG_pointer_type` to a `char` base type, `const` or not —
+`*char` regardless, so C's `char *` and `const char *` are found the same
+way). Reading the actual bytes means resolving the pointer field first:
+`Executable::resolve_pointer` reads it directly if it's already a valid,
+non-zero address in the file (a fixed-address build, or a format — PE,
+Mach-O — that stores the real address there to begin with); if it's `0`
+instead — a position-independent (PIE) build, the default for `rustc` and
+most modern toolchains, storing `0` for the loader to fill in with the slide
+applied — it looks up the matching `R_*_RELATIVE`-family dynamic relocation
+(`relative_relocations`, parsed once at `open` time from `object`'s
+`dynamic_relocations()`, ELF only) and uses its addend as the real address
+instead. From there, a C string's length comes from scanning for the next
+`\0`; a Rust `&str`'s comes straight from its `length` field. `set_string`
+requires the replacement to fit in that same length (same rule as every
+other edit) and queues two patches for a Rust `&str` (the bytes, and
+`length`) but one for a C string (the bytes, re-`\0`-terminated at the new
+length).
+
+**`char` and fieldless enums** (`Value::Char`, `enum_static`, `set_enum`).
+Both exist to close the same hole: a plain `set_static`/`local(..).set(..)`
+only ever checks that a value's *width* matches the variable's — it has no
+idea that not every 4-byte pattern is a valid `char` (a UTF-16 surrogate
+half, or anything past `U+10FFFF`, makes a `char` read back as one
+undefined behaviour), and no idea that not every in-range integer is a
+discriminant any variant of a given enum actually has. `dwarf.rs` gives each
+its own `Class`/metadata so neither can go through the generic path by
+accident: `DW_ATE_UTF` of width 4 becomes `Class::Char` (narrower
+`DW_ATE_UTF`, such as `char16_t`, stays `Class::Unsigned` — a UTF-16 code
+unit isn't a Unicode scalar value by itself, so there's nothing to validate
+it against); `DW_TAG_enumeration_type` collects its `DW_TAG_enumerator`
+children into `ScalarType::variants` (name, `DW_AT_const_value`), read by
+rustc for *any* fieldless enum regardless of `#[repr]`, and by GCC/Clang for
+a plain C `enum` the same way. `set_enum` looks a name up in `variants` and
+writes its value through the ordinary signed-integer encoder (sign-extended
+back out on read, since a C enum's discriminant can be negative); a name
+`variants` doesn't have is `Error::NotFound`, never a guess.
 
 **Cascade mode** (`LocalEditor::cascade`). Only engages when the value given
 to `set`/`set_all` has a different signedness (`Class::Signed` vs

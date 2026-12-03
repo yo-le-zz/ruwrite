@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::live;
 use crate::patch::{checked_range, Patch, PatchSet};
 use crate::protect::{self, Guard, Protection, ProtectionMode, ProtectionTarget, RawTarget, Rule};
-use crate::value::Value;
+use crate::value::{Class, ScalarType, Value};
 
 /// A section of the executable.
 #[derive(Debug, Clone)]
@@ -61,6 +61,19 @@ pub struct Variable {
     pub size: u64,
     /// Where the variable lives.
     pub kind: VariableKind,
+}
+
+/// How a string-shaped static is laid out in memory, decided from its
+/// DWARF type name. See [`Executable::string_static`] and
+/// [`Executable::set_string`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringLayout {
+    /// Rust `&str`: a fat pointer, `data_ptr` then `length` (each
+    /// pointer-sized).
+    RustSlice,
+    /// C/C++ `char *` / `const char *`: a single pointer to NUL-terminated
+    /// bytes, with no separate length field.
+    CString,
 }
 
 /// Storage of a [`Variable`].
@@ -158,6 +171,12 @@ pub struct Executable {
     protections: Vec<Protection>,
     guards: Vec<Guard>,
     data_symbols: Vec<(String, u64, u64)>,
+    /// `(place, target)` for every `R_*_RELATIVE`-style dynamic relocation,
+    /// sorted by `place`. A position-independent (PIE) build stores a `0` in
+    /// a static's pointer field and leaves the real target address only
+    /// here, for the loader to fill in; resolving a `&str`'s `data_ptr` or a
+    /// C `char *` needs this when the direct bytes don't already resolve.
+    relative_relocs: Vec<(u64, u64)>,
 }
 
 impl fmt::Debug for Executable {
@@ -179,6 +198,7 @@ struct Parsed {
     data_symbols: Vec<(String, u64, u64)>,
     rules: Vec<Rule>,
     rules_section: Option<(u64, u64)>,
+    relative_relocs: Vec<(u64, u64)>,
 }
 
 /// Generates a `peek_*` / `poke_*` pair for one scalar type: read or write it
@@ -244,6 +264,7 @@ impl Executable {
             protections,
             guards,
             data_symbols,
+            relative_relocs: parsed.relative_relocs,
         })
     }
 
@@ -401,6 +422,48 @@ impl Executable {
     /// Reads `len` bytes at a virtual address (committed contents, not pending edits).
     pub fn read_bytes(&self, address: u64, len: usize) -> Result<&[u8]> {
         self.slice(self.offset_of(address)?, len as u64)
+    }
+
+    /// Reads the pointer-sized value stored at `field_address` and resolves
+    /// it to the virtual address it points at — needed for `&str`'s
+    /// `data_ptr` and a C `char *`, where the pointer itself is stored
+    /// *inside* a static but points somewhere else entirely (typically
+    /// `.rodata`).
+    ///
+    /// A position-independent (PIE) build stores `0` there instead, to be
+    /// filled in by the loader at run time; in that case the real target
+    /// comes from the matching `R_*_RELATIVE` dynamic relocation recorded in
+    /// the file instead. Anywhere else (a
+    /// fixed-address build, or a format that stores the real address
+    /// directly, such as PE and Mach-O) the stored value is already the
+    /// answer.
+    pub(crate) fn resolve_pointer(&self, field_address: u64) -> Result<u64> {
+        let ptr_size = (self.info.bits / 8) as usize;
+        let raw = self.read_bytes(field_address, ptr_size)?;
+        let mut buf = [0u8; 8];
+        match self.endian() {
+            Endian::Little => buf[..ptr_size].copy_from_slice(raw),
+            Endian::Big => buf[8 - ptr_size..].copy_from_slice(raw),
+        }
+        let direct = match self.endian() {
+            Endian::Little => u64::from_le_bytes(buf),
+            Endian::Big => u64::from_be_bytes(buf),
+        };
+        if direct != 0 && self.vaddr_to_offset(direct).is_some() {
+            return Ok(direct);
+        }
+        if let Ok(idx) = self
+            .relative_relocs
+            .binary_search_by_key(&field_address, |&(place, _)| place)
+        {
+            return Ok(self.relative_relocs[idx].1);
+        }
+        Err(Error::NotInFile {
+            address: field_address,
+            reason: "pointer field is neither a direct, in-file address nor backed by a \
+                     RELATIVE relocation entry"
+                .into(),
+        })
     }
 
     /// Queues the replacement of the bytes at a virtual address.
@@ -686,6 +749,227 @@ impl Executable {
         Ok(self)
     }
 
+    /// How a string-shaped static is actually stored, decided from its
+    /// DWARF type name (see `dwarf::type_at`): either Rust's `&str` (a fat
+    /// pointer — `data_ptr` then `length`, each pointer-sized) or a C/C++
+    /// `char *` / `const char *` (a single pointer to NUL-terminated bytes).
+    fn string_layout(&self, st: &DwStatic) -> Result<StringLayout> {
+        let ptr_size = (self.info.bits / 8) as u64;
+        match st.ty.name.as_str() {
+            "&str" if st.ty.size as u64 == ptr_size * 2 => Ok(StringLayout::RustSlice),
+            "*char" if st.ty.size as u64 == ptr_size => Ok(StringLayout::CString),
+            _ => Err(Error::TypeMismatch {
+                target: st.ty.name.clone(),
+                expected: "a Rust `&str` or a C `char *`",
+                got: "a different type",
+            }),
+        }
+    }
+
+    /// Current contents of a string-shaped `static`: a Rust `&str` or a C
+    /// `char *` / `const char *`. See [`set_string`](Self::set_string) for
+    /// what can be written back.
+    pub fn string_static(&self, name: &str) -> Result<String> {
+        let st = self.find_static(name)?.clone();
+        let (bytes, _) = self.read_string_bytes(&st)?;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    /// Reads the current string bytes (without any terminator) and, for a
+    /// Rust `&str`, the address of its `length` field (`None` for a C
+    /// string, which has no separate length).
+    fn read_string_bytes(&self, st: &DwStatic) -> Result<(&[u8], Option<u64>)> {
+        let ptr_size = (self.info.bits / 8) as u64;
+        match self.string_layout(st)? {
+            StringLayout::RustSlice => {
+                let target = self.resolve_pointer(st.address)?;
+                let length_field = st.address + ptr_size;
+                let raw = self.read_bytes(length_field, ptr_size as usize)?;
+                let mut buf = [0u8; 8];
+                match self.endian() {
+                    Endian::Little => buf[..ptr_size as usize].copy_from_slice(raw),
+                    Endian::Big => buf[8 - ptr_size as usize..].copy_from_slice(raw),
+                }
+                let length = match self.endian() {
+                    Endian::Little => u64::from_le_bytes(buf),
+                    Endian::Big => u64::from_be_bytes(buf),
+                };
+                Ok((
+                    self.read_bytes(target, length as usize)?,
+                    Some(length_field),
+                ))
+            }
+            StringLayout::CString => {
+                let target = self.resolve_pointer(st.address)?;
+                let offset = self.offset_of(target)?;
+                let rest = self.slice(offset, self.image.len() as u64 - offset)?;
+                let len = memchr::memchr(0, rest).ok_or_else(|| Error::NotInFile {
+                    address: target,
+                    reason: "no NUL terminator found for this C string within the file".into(),
+                })?;
+                Ok((&rest[..len], None))
+            }
+        }
+    }
+
+    /// Queues a new value for a string-shaped `static`: a Rust `&str` or a
+    /// C `char *` / `const char *`, whichever `name` turns out to be.
+    ///
+    /// Same-size-or-shorter only, like every other ruwrite edit: the new
+    /// string's bytes replace the old ones in place (`.rodata`, usually), so
+    /// it must fit in the space the old one occupied. A Rust `&str` also
+    /// gets its `length` field updated to match (still just a same-size
+    /// integer rewrite); a C string is simply re-terminated with `\0` at its
+    /// new, possibly shorter, length.
+    pub fn set_string(&mut self, name: &str, new_value: &str) -> Result<&mut Self> {
+        let st = self.find_static(name)?.clone();
+        let ptr_size = (self.info.bits / 8) as usize;
+        let layout = self.string_layout(&st)?;
+        let (old_bytes, length_field) = self.read_string_bytes(&st)?;
+        let old = String::from_utf8_lossy(old_bytes).into_owned();
+        let capacity = old_bytes.len();
+        let new_bytes = new_value.as_bytes();
+        if new_bytes.len() > capacity {
+            return Err(Error::ValueOutOfRange {
+                value: format!("{new_value:?} ({} bytes)", new_bytes.len()),
+                target: format!("{capacity}-byte slot (cannot grow a string in place)"),
+            });
+        }
+        let target = self.resolve_pointer(st.address)?;
+        let target_offset = self.offset_of(target)?;
+
+        if let Some(length_field) = length_field {
+            let mut le = (new_bytes.len() as u64).to_le_bytes()[..ptr_size].to_vec();
+            if self.endian() == Endian::Big {
+                le.reverse();
+            }
+            let field_offset = self.offset_of(length_field)?;
+            self.push_patch(
+                field_offset,
+                Some(length_field),
+                le,
+                format!(
+                    "static {}: length {capacity} -> {}",
+                    st.name,
+                    new_bytes.len()
+                ),
+            )?;
+        }
+
+        let mut written = new_bytes.to_vec();
+        if matches!(layout, StringLayout::CString) {
+            written.push(0);
+        }
+        self.push_patch(
+            target_offset,
+            Some(target),
+            written,
+            format!("static {}: {old:?} -> {new_value:?}", st.name),
+        )?;
+        Ok(self)
+    }
+
+    /// Current variant of a fieldless (C-like) `static` enum — Rust's `enum
+    /// Color { Red, Green }` or a C/C++ `enum`/`enum class` — by name.
+    ///
+    /// Fails with [`Error::Parse`] if the stored discriminant isn't any of
+    /// the enum's known variants (a corrupt or already-tampered-with file,
+    /// or a case `#[non_exhaustive]` — or its C/C++ equivalent, no
+    /// equivalent at all — added after this build's debug info was read).
+    pub fn enum_static(&self, name: &str) -> Result<String> {
+        let st = self.find_static(name)?.clone();
+        let variants = self.enum_variants(&st)?;
+        let current = self.discriminant_of(&st)?;
+        variants
+            .iter()
+            .find(|v| v.value == current)
+            .map(|v| v.name.clone())
+            .ok_or_else(|| {
+                Error::Parse(format!(
+                    "`{}` holds {current}, which isn't any of its known variants ({})",
+                    st.name,
+                    variants
+                        .iter()
+                        .map(|v| v.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            })
+    }
+
+    /// Queues a new variant for a fieldless (C-like) `static` enum — Rust's
+    /// `enum Color { Red, Green }` or a C/C++ `enum`/`enum class`.
+    ///
+    /// Only ever writes a discriminant that's actually one of the enum's own
+    /// named variants, by name — unlike `set_static`, which would happily
+    /// accept any in-range integer, including one no variant has, making
+    /// every later read of this `static` as its Rust (or C++ `enum class`)
+    /// type undefined behaviour.
+    pub fn set_enum(&mut self, name: &str, variant: &str) -> Result<&mut Self> {
+        let st = self.find_static(name)?.clone();
+        let variants = self.enum_variants(&st)?;
+        let Some(new) = variants.iter().find(|v| v.name == variant) else {
+            return Err(Error::NotFound {
+                kind: "variant",
+                name: format!(
+                    "{variant} (known: {})",
+                    variants
+                        .iter()
+                        .map(|v| v.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            });
+        };
+        let current = self.discriminant_of(&st)?;
+        let bytes = Value::from(new.value as i64)
+            .encode(&signed_of(st.ty.size), self.endian())
+            .map_err(|_| Error::ValueOutOfRange {
+                value: new.value.to_string(),
+                target: format!("{}-byte discriminant", st.ty.size),
+            })?;
+        self.push_patch(
+            self.static_offset(&st)?,
+            Some(st.address),
+            bytes,
+            format!(
+                "static {}: {current} -> {} ({})",
+                st.name, new.value, new.name
+            ),
+        )?;
+        Ok(self)
+    }
+
+    /// Every named value `st` can hold, failing if it isn't actually an enum.
+    fn enum_variants(&self, st: &DwStatic) -> Result<Vec<crate::value::EnumVariant>> {
+        if st.ty.variants.is_empty() {
+            return Err(Error::TypeMismatch {
+                target: st.ty.name.clone(),
+                expected: "a fieldless enum",
+                got: "a different type",
+            });
+        }
+        Ok(st.ty.variants.clone())
+    }
+
+    /// Current raw discriminant of an enum `static`, as a plain integer —
+    /// widened to `i128` so it reads correctly whatever the underlying
+    /// type's own width and signedness are.
+    fn discriminant_of(&self, st: &DwStatic) -> Result<i128> {
+        let bytes = self.slice(self.static_offset(st)?, st.ty.size as u64)?;
+        let mut le = bytes.to_vec();
+        if self.endian() == Endian::Big {
+            le.reverse();
+        }
+        let mut buf = [0u8; 16];
+        buf[..le.len()].copy_from_slice(&le);
+        // Sign-extend from the discriminant's own width: a negative C enum
+        // value (allowed, unlike Rust's usually-unsigned layout) must read
+        // back negative, not as a huge positive number.
+        let shift = (16 - le.len()) * 8;
+        Ok((i128::from_le_bytes(buf) << shift) >> shift)
+    }
+
     /// Looks up a local variable of a function and returns an editor for it.
     ///
     /// Only the initial value of the variable can be rewritten, and only in
@@ -939,6 +1223,7 @@ impl Executable {
     peek_poke!(peek_u64, poke_u64, u64, Value::U64, U64);
     peek_poke!(peek_f32, poke_f32, f32, Value::F32, F32);
     peek_poke!(peek_f64, poke_f64, f64, Value::F64, F64);
+    peek_poke!(peek_char, poke_char, char, Value::Char, Char);
 
     // ------------------------------------------------------------------
     // Validation
@@ -1139,15 +1424,12 @@ fn parse(image: &[u8]) -> Result<Parsed> {
     let mut rust_symbols = false;
     for symbol in file.symbols().chain(file.dynamic_symbols()) {
         let Ok(mangled) = symbol.name() else { continue };
-        if rustc_demangle::try_demangle(mangled).is_ok() {
+        let (name, is_rust_symbol) = crate::demangle::demangle_any(mangled);
+        if is_rust_symbol {
             rust_symbols = true;
         }
         if symbol.kind() == SymbolKind::Data && symbol.size() > 0 && symbol.address() != 0 {
-            data_symbols.push((
-                format!("{:#}", rustc_demangle::demangle(mangled)),
-                symbol.address(),
-                symbol.size(),
-            ));
+            data_symbols.push((name, symbol.address(), symbol.size()));
             continue;
         }
         if symbol.kind() != SymbolKind::Text || symbol.size() == 0 || symbol.address() == 0 {
@@ -1160,7 +1442,7 @@ fn parse(image: &[u8]) -> Result<Parsed> {
             symbol.address()
         };
         functions.push(Function {
-            name: format!("{:#}", rustc_demangle::demangle(mangled)),
+            name,
             mangled: mangled.to_string(),
             address,
             size: symbol.size(),
@@ -1169,6 +1451,8 @@ fn parse(image: &[u8]) -> Result<Parsed> {
     }
     functions.sort_by(|a, b| (a.address, &a.mangled).cmp(&(b.address, &b.mangled)));
     functions.dedup_by(|a, b| a.address == b.address && a.mangled == b.mangled);
+
+    let mut relative_relocs = relative_relocations(&file, &arch);
 
     let info = Info {
         format: file.format().into(),
@@ -1184,6 +1468,7 @@ fn parse(image: &[u8]) -> Result<Parsed> {
     };
 
     let (rules, rules_section) = protect::read_rules(&file);
+    relative_relocs.sort_unstable_by_key(|&(place, _)| place);
     let mut parsed = Parsed {
         info,
         sections,
@@ -1191,6 +1476,7 @@ fn parse(image: &[u8]) -> Result<Parsed> {
         data_symbols,
         rules,
         rules_section,
+        relative_relocs,
     };
     // Les décalages dans le fichier se déduisent des sections.
     let offsets: Vec<Option<u64>> = parsed
@@ -1210,6 +1496,51 @@ fn section_offset(sections: &[Section], address: u64) -> Option<u64> {
         (s.address != 0 && (s.address..s.address + s.size).contains(&address))
             .then(|| base + (address - s.address))
     })
+}
+
+/// A plain signed integer type of the given width, for encoding an enum's
+/// discriminant through the ordinary `Value::encode` machinery instead of
+/// duplicating its range checks.
+fn signed_of(size: usize) -> ScalarType {
+    ScalarType {
+        name: format!("i{}", size * 8),
+        class: Class::Signed,
+        size,
+        variants: Vec::new(),
+    }
+}
+
+/// `(place, target)` for every dynamic `R_*_RELATIVE`-family relocation:
+/// a pointer stored as `0` at `place`, meant to be filled in at load time
+/// with `target` (plus the load bias, which a file on disk doesn't have).
+/// Only the handful of architectures ruwrite otherwise supports are
+/// recognised; anywhere else, a zeroed pointer field simply stays
+/// unresolvable (see [`Executable::resolve_pointer`]).
+///
+/// ELF-only: a PE or Mach-O static's pointer is already the real address in
+/// the file (no separate relocation table needed to get it), as confirmed
+/// against both formats' synthetic test images.
+fn relative_relocations(file: &object::File, arch: &Arch) -> Vec<(u64, u64)> {
+    let Some(relocs) = file.dynamic_relocations() else {
+        return Vec::new();
+    };
+    relocs
+        .filter_map(|(place, reloc)| {
+            let object::RelocationFlags::Elf { r_type } = reloc.flags() else {
+                return None;
+            };
+            let expected = match arch {
+                Arch::X86_64 => Some(8),                  // R_X86_64_RELATIVE
+                Arch::X86 => Some(8),                     // R_386_RELATIVE
+                Arch::Aarch64 => Some(1027),              // R_AARCH64_RELATIVE
+                Arch::Arm => Some(23),                    // R_ARM_RELATIVE
+                Arch::Riscv64 | Arch::Riscv32 => Some(3), // R_RISCV_RELATIVE
+                _ => None,
+            };
+            let is_relative = matches!(expected, Some(n) if r_type.0 == n);
+            is_relative.then_some((place, reloc.addend() as u64))
+        })
+        .collect()
 }
 
 /// Marques laissées par `rustc` même dans un binaire sans symboles.

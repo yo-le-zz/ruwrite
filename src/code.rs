@@ -67,6 +67,7 @@ fn bits(value: Value) -> u64 {
         Value::U64(v) => v,
         Value::F32(v) => u64::from(v.to_bits()),
         Value::F64(v) => v.to_bits(),
+        Value::Char(v) => u64::from(v as u32),
     }
 }
 

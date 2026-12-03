@@ -154,8 +154,10 @@ fn slot_of(local: &DwLocal, base: FrameBase, bitness: u32) -> Option<(Register, 
         FrameBase::Register(number) => {
             Some((x86::frame_register(number, bitness)?, local.frame_offset))
         }
-        FrameBase::Cfa if bitness == 64 => Some((Register::RBP, local.frame_offset - 16)),
-        FrameBase::Cfa => Some((Register::EBP, local.frame_offset - 8)),
+        FrameBase::Cfa(addend) if bitness == 64 => {
+            Some((Register::RBP, local.frame_offset + addend + 16))
+        }
+        FrameBase::Cfa(addend) => Some((Register::EBP, local.frame_offset + addend + 8)),
         FrameBase::Unknown => None,
     }
 }
@@ -259,6 +261,7 @@ mod tests {
             name: "i32".into(),
             class: Class::Signed,
             size: 4,
+            variants: Vec::new(),
         }
     }
 

@@ -12,10 +12,17 @@ pub enum Class {
     Bool,
     /// Signed integers (`i8` .. `i64`, `isize`, `i128`).
     Signed,
-    /// Unsigned integers (`u8` .. `u64`, `usize`, `u128`) and characters.
+    /// Unsigned integers (`u8` .. `u64`, `usize`, `u128`).
     Unsigned,
     /// `f32` and `f64`.
     Float,
+    /// `char` — a 4-byte Unicode scalar value (`DW_ATE_UTF`). Kept separate
+    /// from `Unsigned`, which the same 4 bytes would otherwise also match,
+    /// so that an edit is checked against `char::from_u32` (surrogates and
+    /// anything past `U+10FFFF` are not valid, and `std::mem::transmute`-ing
+    /// one into a `char` is instant undefined behaviour) rather than just
+    /// against "fits in 4 bytes".
+    Char,
     /// Anything else (structs, arrays, pointers...): only raw bytes can be written.
     Other,
 }
@@ -26,6 +33,7 @@ impl Class {
             Class::Bool => "a bool",
             Class::Signed | Class::Unsigned => "an integer",
             Class::Float => "a float",
+            Class::Char => "a char",
             Class::Other => "raw bytes",
         }
     }
@@ -33,6 +41,7 @@ impl Class {
 
 /// Description of the storage of a scalar: its category and its size in bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ScalarType {
     /// Name as written in the source (`i32`, `bool`, ...).
     pub name: String,
@@ -40,6 +49,22 @@ pub struct ScalarType {
     pub class: Class,
     /// Size in bytes.
     pub size: usize,
+    /// For a fieldless (C-like) enum — Rust's `enum Color { Red, Green }` or
+    /// a C/C++ `enum`/`enum class` — every named value it can hold. Empty
+    /// for anything else. Read and written through `Executable::enum_static`
+    /// and `Executable::set_enum`.
+    pub variants: Vec<EnumVariant>,
+}
+
+/// One named value of a fieldless enum, as found in DWARF
+/// (`DW_TAG_enumerator`): `Color::Green = 1` becomes `{ name: "Green", value: 1 }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumVariant {
+    /// The variant's own name (never namespace-qualified).
+    pub name: String,
+    /// Its discriminant, widened to `i128` so it fits whatever the
+    /// underlying type's width and signedness are.
+    pub value: i128,
 }
 
 /// A scalar value (`bool`, integers, floats).
@@ -70,6 +95,8 @@ pub enum Value {
     F32(f32),
     /// `f64`.
     F64(f64),
+    /// `char` — always a valid Unicode scalar value, by construction.
+    Char(char),
 }
 
 macro_rules! impl_from {
@@ -83,6 +110,7 @@ macro_rules! impl_from {
 impl_from!(
     bool => Bool, i8 => I8, i16 => I16, i32 => I32, i64 => I64,
     u8 => U8, u16 => U16, u32 => U32, u64 => U64, f32 => F32, f64 => F64,
+    char => Char,
 );
 
 macro_rules! impl_named_constructor {
@@ -103,6 +131,12 @@ impl Value {
     /// Builds a `bool` value.
     pub fn bool(b: bool) -> Value {
         Value::Bool(b)
+    }
+
+    /// Builds a `char` value. Always a valid Unicode scalar value, since
+    /// `char` itself guarantees that.
+    pub fn char(c: char) -> Value {
+        Value::Char(c)
     }
 
     impl_named_constructor!(
@@ -126,6 +160,7 @@ impl fmt::Display for Value {
             Value::U64(v) => write!(f, "{v}"),
             Value::F32(v) => write!(f, "{v}"),
             Value::F64(v) => write!(f, "{v}"),
+            Value::Char(v) => write!(f, "{v:?}"),
         }
     }
 }
@@ -145,6 +180,7 @@ impl Value {
             Value::U64(_) => "u64",
             Value::F32(_) => "f32",
             Value::F64(_) => "f64",
+            Value::Char(_) => "char",
         }
     }
 
@@ -154,7 +190,7 @@ impl Value {
         match self {
             Value::Bool(_) | Value::I8(_) | Value::U8(_) => 1,
             Value::I16(_) | Value::U16(_) => 2,
-            Value::I32(_) | Value::U32(_) | Value::F32(_) => 4,
+            Value::I32(_) | Value::U32(_) | Value::F32(_) | Value::Char(_) => 4,
             Value::I64(_) | Value::U64(_) | Value::F64(_) => 8,
         }
     }
@@ -166,6 +202,7 @@ impl Value {
             Value::I8(_) | Value::I16(_) | Value::I32(_) | Value::I64(_) => Class::Signed,
             Value::U8(_) | Value::U16(_) | Value::U32(_) | Value::U64(_) => Class::Unsigned,
             Value::F32(_) | Value::F64(_) => Class::Float,
+            Value::Char(_) => Class::Char,
         }
     }
 
@@ -192,6 +229,7 @@ impl Value {
             name: self.type_name().into(),
             class: self.class(),
             size: self.size(),
+            variants: Vec::new(),
         }
     }
 
@@ -252,6 +290,17 @@ impl Value {
                 }
                 Ok(bytes)
             }
+            Class::Char => match self {
+                Value::Char(c) if target.size == 4 => {
+                    let mut bytes = (*c as u32).to_le_bytes().to_vec();
+                    if endian == Endian::Big {
+                        bytes.reverse();
+                    }
+                    Ok(bytes)
+                }
+                Value::Char(_) => Err(out_of_range()),
+                _ => Err(mismatch()),
+            },
             Class::Other => Err(mismatch()),
         }
     }
@@ -285,6 +334,15 @@ impl Value {
             (Class::Unsigned, 8) => Ok(Value::U64(u64::from_le_bytes(le[..8].try_into().unwrap()))),
             (Class::Float, 4) => Ok(Value::F32(f32::from_le_bytes(le[..4].try_into().unwrap()))),
             (Class::Float, 8) => Ok(Value::F64(f64::from_le_bytes(le[..8].try_into().unwrap()))),
+            (Class::Char, 4) => {
+                let n = u32::from_le_bytes(le[..4].try_into().unwrap());
+                char::from_u32(n).map(Value::Char).ok_or_else(|| {
+                    Error::Parse(format!(
+                        "`{}` holds {n:#x}, not a valid Unicode scalar value",
+                        target.name
+                    ))
+                })
+            }
             _ => Err(unsupported()),
         }
     }
@@ -299,6 +357,7 @@ mod tests {
             name: name.into(),
             class,
             size,
+            variants: Vec::new(),
         }
     }
 
@@ -356,6 +415,35 @@ mod tests {
             Value::decode(&bytes, &t, Endian::Big).unwrap(),
             Value::F64(-0.25)
         );
+    }
+
+    #[test]
+    fn chars_round_trip_through_their_codepoint() {
+        let t = ty("char", Class::Char, 4);
+        let bytes = Value::char('é').encode(&t, Endian::Little).unwrap();
+        assert_eq!(bytes, ('é' as u32).to_le_bytes());
+        assert_eq!(
+            Value::decode(&bytes, &t, Endian::Little).unwrap(),
+            Value::Char('é')
+        );
+    }
+
+    #[test]
+    fn a_surrogate_codepoint_is_not_a_valid_char() {
+        // 0xD800 is a UTF-16 surrogate half: not a valid Unicode scalar
+        // value, so not a valid Rust `char` — decoding it must fail rather
+        // than silently hand back something `unsafe { transmute }` could
+        // have produced only through undefined behaviour.
+        let t = ty("char", Class::Char, 4);
+        let err = Value::decode(&0xD800u32.to_le_bytes(), &t, Endian::Little);
+        assert!(matches!(err, Err(Error::Parse(_))));
+    }
+
+    #[test]
+    fn a_plain_integer_is_not_accepted_where_a_char_is_expected() {
+        let t = ty("char", Class::Char, 4);
+        let err = Value::from(65u32).encode(&t, Endian::Little);
+        assert!(matches!(err, Err(Error::TypeMismatch { .. })));
     }
 
     #[test]

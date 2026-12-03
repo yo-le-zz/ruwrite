@@ -15,6 +15,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "cpp_demangle"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b0fa7b695ebf7023a5af95490233db9d2987c212ce56ec1cf831763f9deaf80"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -111,8 +120,9 @@ checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "ruwrite"
-version = "0.4.1"
+version = "0.5.3"
 dependencies = [
+ "cpp_demangle",
  "gimli",
  "iced-x86",
  "memchr",
@@ -124,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "ruwrite-macros"
-version = "0.4.1"
+version = "0.5.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -133,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "ruwrite-playground"
-version = "0.4.0"
+version = "0.5.3"
 dependencies = [
  "ruwrite",
 ]

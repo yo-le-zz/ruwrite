@@ -46,20 +46,33 @@ fn main() -> ruwrite::Result<()> {
   range-checked against the variable type, overlapping edits refused,
   `mut`-correctness enforced (see below).
 - **Hot patching** of a running process (Linux): `exe.commit_hot(pid)`.
-- **Multi-architecture**: x86, x86_64 and aarch64 get full code generation; any
-  other architecture (RISC-V, MIPS, PowerPC, ...) supports byte-level patching.
+- **Multi-architecture**: x86 (32-bit) and x86_64 get full code generation
+  plus local-variable rewriting and disassembly; aarch64 gets code generation;
+  any other architecture (RISC-V, MIPS, PowerPC, ...) supports byte-level
+  patching.
+- **ELF, PE (Windows) and Mach-O**: the whole pipeline goes through the
+  format-agnostic [`object`](https://docs.rs/object) crate, so none of the
+  above is Linux-only — it's the same code path for a Windows `.exe`. 32-bit
+  x86 and Windows PE both have a dedicated regression test (`tests/multiarch.rs`),
+  built the same way as the others: a hand-built synthetic executable, no
+  cross toolchain required.
 - **Protection built in**: `#[ruwrite::protect(..)]` lets a program declare
   parts of itself nobody may rewrite — see
   [Protecting your program](#protecting-your-program).
 - **Target programs don't need to cooperate**: no hook, no special build flag
   other than debug info for variable access (and not even that for
   `find_value`/raw bytes).
+- **Early support for plain C and C++ binaries**, through `open_any`: function
+  discovery, disassembly, `recover()`, raw patching, and local-variable
+  rewriting all work on a C or C++ program compiled with debug info (`-g`),
+  not just Rust. Protection stays Rust-only — see
+  [C and C++ binaries](#c-and-c-binaries-early-support).
 
 ## Installation
 
 ```toml
 [dependencies]
-ruwrite = "0.4"
+ruwrite = "0.5"
 ```
 
 Requires Rust 1.88 or newer.
@@ -97,15 +110,21 @@ of a plain "not found", naming the problem.
 ### 3. Queue edits
 
 Values are built with a named constructor (`Value::u8(2)`, `Value::i32(-5)`,
-`Value::f64(1.5)`, `Value::bool(true)`) instead of a Rust literal suffix like
-`2u8`: the number stays separate from its type, which stays readable when the
-two don't match the variable's own type (see
-[Same size only](#limitations-read-this)).
+`Value::f64(1.5)`, `Value::bool(true)`, `Value::char('é')`) instead of a Rust
+literal suffix like `2u8`: the number stays separate from its type, which
+stays readable when the two don't match the variable's own type (see
+[Same size only](#limitations-read-this)). `char` is its own `Value`
+variant rather than a disguised `u32` on purpose: `Value::char(c)` only ever
+holds an actual Unicode scalar value, so there's no way to write a
+discriminant-looking `u32` into a `char` variable that would make every
+later read of it undefined behaviour.
 
 | Call | Effect |
 |------|--------|
 | `exe.set_static("NAME", Value::i32(5))` | new value of a scalar `static` (width and signedness taken from the variable) |
 | `exe.set_static_bytes("NAME", b"...")` | new contents of a `static` of any type (arrays, structs) |
+| `exe.string_static("NAME")` / `exe.set_string("NAME", "...")` | current value / new value of a `&str` or `char *` `static`, by name — same or shorter only (see below) |
+| `exe.enum_static("NAME")` / `exe.set_enum("NAME", "Variant")` | current variant / new variant of a fieldless (C-like) `static` enum, by name |
 | `exe.local("fn", "var")?.set(Value::u8(2))` | initial value of a local variable |
 | `exe.local("fn", "var")?.cascade().set(..)` | same, and also flips comparisons that no longer match the new signedness (see below) |
 | `exe.local("fn", "var")?.assign_at(addr, Value::i32(7))` | new assignment inserted in freed space; only for `mut` variables (see below) |
@@ -115,9 +134,35 @@ two don't match the variable's own type (see
 | `exe.function("f")?.replace_code(&bytes)` | your own machine code |
 | `exe.patch_bytes(addr, &bytes)` / `nop(addr, n)` | raw bytes at a virtual address |
 | `exe.replace_bytes(b"old", b"new")` | same-length replacement of every occurrence (string literals) |
-| `exe.peek_i32(addr)` / `exe.poke_i32(addr, Value::i32(5))` (and `_bool`, `_i8`..`_i64`, `_u8`..`_u64`, `_f32`, `_f64`) | read / queue-write one scalar at a known address, no DWARF needed |
+| `exe.peek_i32(addr)` / `exe.poke_i32(addr, Value::i32(5))` (and `_bool`, `_i8`..`_i64`, `_u8`..`_u64`, `_f32`, `_f64`, `_char`) | read / queue-write one scalar at a known address, no DWARF needed |
 
 `exe.pending()` lists the queued edits, `exe.discard()` drops them.
+
+`set_string` is a named alternative to `replace_bytes` for a `static`
+holding a string: unlike `replace_bytes`, it finds the current bytes itself
+(following the pointer, which on a position-independent build is stored as
+`0` and resolved through a relocation instead — see
+[Limitations](#limitations-read-this)) and accepts a **shorter**
+replacement, not just an equal-length one — updating a Rust `&str`'s
+`length` field or a C string's `\0` terminator to match.
+
+```rust
+let mut exe = ruwrite::Executable::open("path/to/program")?;
+exe.set_string("GREETING", "Bye!")?;   // static GREETING: &str = "Hello, world!"
+exe.commit()?;
+```
+
+`set_enum` is the same idea applied to a fieldless (C-like) enum: Rust's
+`enum Color { Red, Green, Blue }` (any `#[repr]`, or none) or a C/C++
+`enum`/`enum class`. `set_static` would happily write any discriminant that
+fits the variable's width, including one no variant actually has — reading
+that back as the enum type is undefined behaviour. `set_enum` only accepts
+one of the type's own variants, by name:
+
+```rust
+exe.set_enum("COLOR", "Blue")?;   // static COLOR: Color = Color::Green;
+exe.commit()?;
+```
 
 ### 4. Validate
 
@@ -239,6 +284,46 @@ as code. With debug info, locals keep their real names and types and the
 signature is filled in from DWARF; without it, slots are named from their
 stack offset (`var_RBP_neg0x4`) and the signature is marked unknown.
 Supported on x86 and x86_64, like disassembly.
+
+### C and C++ binaries (early support)
+
+Nothing in ruwrite's symbol and DWARF reading was ever actually tied to
+Rust — the "Rust" check only gates `open`'s friendlier error message,
+`open_any` always skipped it. A C or C++ program compiled with debug info
+(`-g`, GCC or Clang) works the same way a Rust one does:
+
+```rust
+let mut exe = ruwrite::Executable::open_any("path/to/a.out")?;
+exe.local("compute", "a")?.set(ruwrite::Value::i32(100))?;
+exe.commit()?;
+```
+
+Function discovery, disassembly, `recover()`, raw byte patching and
+local-variable rewriting all work. C++ names are demangled (Itanium ABI)
+and an out-of-line definition — a method or a `static` data member,
+declared in its class or namespace and defined elsewhere, as most
+non-trivial C++ code is — is resolved to the same namespace-qualified name
+(`ns::Type::member`) the symbol table reports, type included, so
+`local()`/`function()`/`set_static()` find it under the name you'd expect:
+
+```rust
+let mut exe = ruwrite::Executable::open_any("path/to/a.out")?;
+exe.set_static("ns::Thing::counter", ruwrite::Value::i32(999))?;
+exe.commit()?;
+```
+
+`set_string`/`string_static` (above) work on a C string too — `const char
+*greeting = "...";` is recognised and rewritten the same way as a Rust
+`&str`, just without a separate length field to update (a C string is
+re-terminated with `\0` instead). `set_enum`/`enum_static` likewise work on
+a plain C `enum` or a C++ `enum class` exactly as they do on a Rust one.
+
+What doesn't carry over: **protection** (`#[ruwrite::protect]`) is a Rust
+proc-macro, so it has no equivalent here; overloaded C++ functions are not
+distinguished by parameter types (the last one found by that name wins —
+avoid overloading a function you intend to rewrite); and cascade mode's
+"the rest of the function" reasoning is exactly as narrow as it is for Rust
+(see [above](#cascade-mode-keeping-the-rest-of-the-function-consistent)).
 
 ## Protecting your program
 
@@ -393,6 +478,16 @@ has honest limits:
   Virus & threat protection → Ransomware protection, if you hit this.
 - Code generation (`returns`, `disable`, `redirect_to`) covers x86, x86_64 and
   aarch64. Elsewhere use `replace_code` with your own bytes.
+- **`set_string`/`string_static`** only handle `static`s (not yet a local
+  variable), and the replacement must fit in the old string's byte length —
+  same rule as everything else. Resolving the pointer on a
+  position-independent build needs a `R_*_RELATIVE` relocation entry, read
+  for x86, x86_64, aarch64, arm and RISC-V; elsewhere (or if none is found)
+  it's reported as an unresolvable address rather than guessed.
+- **`set_enum`/`enum_static`** only handle a *fieldless* enum (no variant
+  carries data) — the only shape that's just an integer discriminant under
+  the hood, which is what DWARF actually exposes a name/value list for. A
+  data-carrying Rust enum isn't readable or writable at all yet.
 
 Use it on programs you own or are allowed to modify.
 
@@ -404,10 +499,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace         # unit, multi-arch and end-to-end tests
 ```
 
-- `tests/multiarch.rs` builds synthetic ELF executables for x86_64, aarch64 and
-  RISC-V and rewrites them, so every architecture is checked without a cross
-  toolchain.
-- `playground/tests/e2e.rs` rewrites real compiled programs and runs them.
+- `tests/multiarch.rs` builds synthetic executables by hand — ELF64 (x86_64,
+  aarch64, RISC-V), ELF32 (x86) and PE32+ (Windows x86_64) — and rewrites
+  them, so every architecture and file format is checked without a cross
+  toolchain or a Windows machine.
+- `tests/c_support.rs` compiles tiny C and C++ programs with the host's
+  compiler and rewrites them, the same way `playground/tests/e2e.rs` does
+  for Rust ones (skipped, not failed, if no C/C++ compiler is installed).
+- `playground/tests/e2e.rs` rewrites real compiled Rust programs and runs
+  them.
 - Architecture notes: [`docs/how-it-works.md`](docs/how-it-works.md).
 
 ## License

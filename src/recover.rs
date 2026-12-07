@@ -262,6 +262,10 @@ mod tests {
             class: Class::Signed,
             size: 4,
             variants: Vec::new(),
+            element: None,
+            fields: Vec::new(),
+            data_enum: None,
+            vec: None,
         }
     }
 

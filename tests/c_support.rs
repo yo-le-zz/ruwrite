@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ruwrite::{Executable, Value};
+use ruwrite::{Error, Executable, Value};
 
 /// A tiny compiled sample, cleaned up on drop. `None` when the compiler
 /// isn't available, in which case the test using it returns early.
@@ -218,6 +218,235 @@ int main(void) {
 
     let after = Command::new(&path).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&after.stdout).trim(), "color=BLUE");
+}
+
+#[test]
+fn a_c_array_static_element_can_be_read_and_rewritten() {
+    let c = compile(
+        "gcc",
+        "c_array_demo",
+        r#"
+#include <stdio.h>
+
+int scores[4] = {10, 20, 30, 40};
+
+int main(void) {
+    printf("scores=%d,%d,%d,%d\n", scores[0], scores[1], scores[2], scores[3]);
+    return 0;
+}
+"#,
+    );
+    let Some(path) = c.0.clone() else { return };
+
+    let mut exe = Executable::open_any(&path).unwrap();
+    let values = exe.array_static("scores").unwrap();
+    assert_eq!(
+        values,
+        vec![
+            Value::i32(10),
+            Value::i32(20),
+            Value::i32(30),
+            Value::i32(40)
+        ]
+    );
+
+    exe.set_array_element("scores", 2, Value::i32(99)).unwrap();
+    exe.commit().unwrap();
+
+    let after = Command::new(&path).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&after.stdout).trim(),
+        "scores=10,20,99,40"
+    );
+}
+
+#[test]
+fn a_c_multidimensional_array_is_flattened_in_row_major_order() {
+    let c = compile(
+        "gcc",
+        "c_array2d_demo",
+        r#"
+#include <stdio.h>
+
+int grid[3][2] = {{1, 2}, {3, 4}, {5, 6}};
+
+int main(void) {
+    for (int r = 0; r < 3; r++) {
+        for (int col = 0; col < 2; col++) {
+            printf("%d,", grid[r][col]);
+        }
+    }
+    printf("\n");
+    return 0;
+}
+"#,
+    );
+    let Some(path) = c.0.clone() else { return };
+
+    let mut exe = Executable::open_any(&path).unwrap();
+    // Row-major: grid[1][1] (second row, second column) is flat index 3.
+    assert_eq!(
+        exe.array_static("grid").unwrap(),
+        vec![
+            Value::i32(1),
+            Value::i32(2),
+            Value::i32(3),
+            Value::i32(4),
+            Value::i32(5),
+            Value::i32(6)
+        ]
+    );
+
+    exe.set_array_element("grid", 3, Value::i32(99)).unwrap();
+    exe.commit().unwrap();
+
+    let after = Command::new(&path).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&after.stdout).trim(),
+        "1,2,3,99,5,6,"
+    );
+}
+
+#[test]
+fn a_c_struct_static_field_can_be_read_and_rewritten() {
+    let c = compile(
+        "gcc",
+        "c_struct_demo",
+        r#"
+#include <stdio.h>
+
+struct Point {
+    int x;
+    int y;
+};
+
+struct Point origin = {3, 4};
+
+int main(void) {
+    printf("origin=%d,%d\n", origin.x, origin.y);
+    return 0;
+}
+"#,
+    );
+    let Some(path) = c.0.clone() else { return };
+
+    let mut exe = Executable::open_any(&path).unwrap();
+    assert_eq!(
+        exe.struct_static("origin").unwrap(),
+        vec![
+            ("x".to_string(), Value::i32(3)),
+            ("y".to_string(), Value::i32(4))
+        ]
+    );
+
+    exe.set_struct_field("origin", "y", 99).unwrap();
+    exe.commit().unwrap();
+
+    let after = Command::new(&path).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&after.stdout).trim(), "origin=3,99");
+}
+
+#[test]
+fn a_c_array_of_structs_element_field_can_be_read_and_rewritten() {
+    let c = compile(
+        "gcc",
+        "c_array_of_structs_demo",
+        r#"
+#include <stdio.h>
+
+struct Point {
+    int x;
+    int y;
+};
+
+struct Point grid[3] = {{1, 2}, {3, 4}, {5, 6}};
+
+int main(void) {
+    for (int i = 0; i < 3; i++) {
+        printf("%d,%d,", grid[i].x, grid[i].y);
+    }
+    printf("\n");
+    return 0;
+}
+"#,
+    );
+    let Some(path) = c.0.clone() else { return };
+
+    let mut exe = Executable::open_any(&path).unwrap();
+    assert_eq!(
+        exe.array_element_fields("grid", 1).unwrap(),
+        vec![
+            ("x".to_string(), Value::i32(3)),
+            ("y".to_string(), Value::i32(4))
+        ]
+    );
+    assert!(matches!(
+        exe.array_element_fields("grid", 9),
+        Err(Error::ValueOutOfRange { .. })
+    ));
+
+    exe.set_array_element_field("grid", 2, "x", 99).unwrap();
+    exe.commit().unwrap();
+
+    let after = Command::new(&path).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&after.stdout).trim(),
+        "1,2,3,4,99,6,"
+    );
+}
+
+#[test]
+fn a_c_bitfield_can_be_read_and_rewritten_without_touching_its_siblings() {
+    let c = compile(
+        "gcc",
+        "c_bitfield_demo",
+        r#"
+#include <stdio.h>
+
+struct Flags {
+    unsigned int a : 3;
+    unsigned int b : 5;
+    unsigned int c : 1;
+};
+
+struct Flags F = {1, 2, 0};
+
+int main(void) {
+    printf("flags=%u,%u,%u\n", F.a, F.b, F.c);
+    return 0;
+}
+"#,
+    );
+    let Some(path) = c.0.clone() else { return };
+
+    let mut exe = Executable::open_any(&path).unwrap();
+    assert_eq!(exe.struct_bitfield("F", "a").unwrap(), 1);
+    assert_eq!(exe.struct_bitfield("F", "b").unwrap(), 2);
+    assert_eq!(exe.struct_bitfield("F", "c").unwrap(), 0);
+
+    // Out of range for a 5-bit unsigned field (max 31).
+    assert!(matches!(
+        exe.set_struct_bitfield("F", "b", 32),
+        Err(Error::ValueOutOfRange { .. })
+    ));
+    // A byte-aligned API refuses a bitfield, and vice versa.
+    assert!(matches!(
+        exe.set_struct_field("F", "a", 0),
+        Err(Error::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        exe.struct_bitfield("origin_not_a_thing", "a"),
+        Err(Error::NotFound { .. })
+    ));
+
+    exe.set_struct_bitfield("F", "b", 17).unwrap();
+    exe.commit().unwrap();
+
+    let after = Command::new(&path).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&after.stdout).trim(),
+        "flags=1,17,0"
+    );
 }
 
 #[test]

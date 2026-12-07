@@ -470,7 +470,7 @@ fn describe_type<'a>(
     entry: &Entry<'a>,
 ) -> gimli::Result<ScalarType> {
     match entry.attr_value(gimli::DW_AT_type) {
-        Some(AttributeValue::UnitRef(offset)) => type_at(dwarf, unit, offset, 0),
+        Some(AttributeValue::UnitRef(offset)) => type_at(dwarf, unit, offset, 0, 0),
         _ => Ok(unknown_type()),
     }
 }
@@ -481,6 +481,10 @@ fn unknown_type() -> ScalarType {
         class: Class::Other,
         size: 0,
         variants: Vec::new(),
+        element: None,
+        fields: Vec::new(),
+        data_enum: None,
+        vec: None,
     }
 }
 
@@ -489,6 +493,7 @@ fn type_at<'a>(
     unit: &Unit<'a>,
     offset: UnitOffset<usize>,
     hops: u8,
+    depth: u8,
 ) -> gimli::Result<ScalarType> {
     // Garde-fou contre les chaînes de typedef cycliques.
     if hops > 16 {
@@ -502,11 +507,14 @@ fn type_at<'a>(
         .unwrap_or(0) as usize;
 
     match entry.tag() {
+        // Transparent wrappers: the same logical type one level down, so
+        // `depth` (which controls struct-field expansion below) doesn't
+        // advance for these — only `hops` does, as the general cycle guard.
         gimli::DW_TAG_typedef
         | gimli::DW_TAG_const_type
         | gimli::DW_TAG_volatile_type
         | gimli::DW_TAG_restrict_type => match entry.attr_value(gimli::DW_AT_type) {
-            Some(AttributeValue::UnitRef(next)) => type_at(dwarf, unit, next, hops + 1),
+            Some(AttributeValue::UnitRef(next)) => type_at(dwarf, unit, next, hops + 1, depth),
             _ => Ok(unknown_type()),
         },
         gimli::DW_TAG_base_type => {
@@ -531,9 +539,13 @@ fn type_at<'a>(
                 class,
                 size: byte_size,
                 variants: Vec::new(),
+                element: None,
+                fields: Vec::new(),
+                data_enum: None,
+                vec: None,
             })
         }
-        gimli::DW_TAG_array_type => array_type(dwarf, unit, &entry, hops),
+        gimli::DW_TAG_array_type => array_type(dwarf, unit, &entry, hops, depth),
         // A fieldless (C-like) enum: Rust's `enum Color { Red, Green }` (with
         // or without an explicit `#[repr]`) and a C/C++ `enum`/`enum class`
         // both come through as this, with one `DW_TAG_enumerator` child per
@@ -546,6 +558,63 @@ fn type_at<'a>(
                 class: Class::Other,
                 size: byte_size,
                 variants,
+                element: None,
+                fields: Vec::new(),
+                data_enum: None,
+                vec: None,
+            })
+        }
+        // A struct, class or union: `DW_TAG_structure_type`/`DW_TAG_class_type`
+        // (C++ classes use the latter; Rust structs and C structs both use
+        // the former) collect their `DW_TAG_member` children into `fields`
+        // (name, byte offset, own type), read and written by name through
+        // `struct_static`/`set_struct_field`. Rust's `&str` is a
+        // `DW_TAG_structure_type` too (named `"&str"` below), but it's
+        // handled separately by address arithmetic in `string_static`, so
+        // populating its `fields` here as well is harmless.
+        //
+        // Only expanded at `depth == 0` — the static/local's own type, not
+        // every struct reachable through it. Rust's standard types nest
+        // deeply and widely (a `String` alone pulls in `Vec`, `RawVec`,
+        // `Unique`, `NonNull`, allocator state...); fully expanding every
+        // field of every field, with no memoisation, turns one lookup into
+        // a combinatorial blow-up. Field access only ever targets one named,
+        // scalar field of the *queried* struct, so a field's own nested
+        // fields (if it's itself a struct) are never actually needed.
+        gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type => {
+            // A Rust enum that carries data in at least one variant compiles
+            // to this same `DW_TAG_structure_type`, but its lone direct
+            // child is a `DW_TAG_variant_part` instead of `DW_TAG_member`s —
+            // checked (and only fully walked) at `depth == 0`, for the same
+            // blow-up reason `fields` below only expands there.
+            let data_enum = if depth == 0 {
+                data_enum_info(dwarf, unit, &entry, hops)?
+            } else {
+                None
+            };
+            let fields = if depth == 0 && data_enum.is_none() {
+                struct_fields(dwarf, unit, &entry, hops, depth)?
+            } else {
+                Vec::new()
+            };
+            // Same `depth == 0` gating, and for the same reason: `vec_info`
+            // walks a fixed, known chain of fields (not arbitrary recursion),
+            // but there is still no need to look for it anywhere but the
+            // top-level type actually being queried.
+            let vec = if depth == 0 && data_enum.is_none() {
+                vec_info(dwarf, unit, &entry, hops)?
+            } else {
+                None
+            };
+            Ok(ScalarType {
+                name: name.unwrap_or_else(|| "?".into()),
+                class: Class::Other,
+                size: byte_size,
+                variants: Vec::new(),
+                element: None,
+                fields,
+                data_enum: data_enum.map(Box::new),
+                vec: vec.map(Box::new),
             })
         }
         // `char *` / `const char *`: named uniformly as `*char` regardless of
@@ -555,7 +624,9 @@ fn type_at<'a>(
         // `*T` — not acted on specially, but readable in `variables()`.
         gimli::DW_TAG_pointer_type => {
             let pointee = match entry.attr_value(gimli::DW_AT_type) {
-                Some(AttributeValue::UnitRef(next)) => Some(type_at(dwarf, unit, next, hops + 1)?),
+                Some(AttributeValue::UnitRef(next)) => {
+                    Some(type_at(dwarf, unit, next, hops + 1, depth + 1)?)
+                }
                 _ => None,
             };
             let name = match &pointee {
@@ -568,6 +639,10 @@ fn type_at<'a>(
                 class: Class::Other,
                 size: byte_size,
                 variants: Vec::new(),
+                element: None,
+                fields: Vec::new(),
+                data_enum: None,
+                vec: None,
             })
         }
         _ => Ok(ScalarType {
@@ -575,6 +650,10 @@ fn type_at<'a>(
             class: Class::Other,
             size: byte_size,
             variants: Vec::new(),
+            element: None,
+            fields: Vec::new(),
+            data_enum: None,
+            vec: None,
         }),
     }
 }
@@ -610,19 +689,395 @@ fn enumerator_variants<'a>(
     Ok(variants)
 }
 
-/// `[T; N]` : taille = taille de T × N (une seule dimension, comme rustc).
+/// Every `DW_TAG_member` child of a struct/class/union entry: its name,
+/// byte offset (`DW_AT_data_member_location`) and own type, in declaration
+/// order. A member with no usable offset or type (a static member stored
+/// elsewhere, a `DW_TAG_inheritance` base...) is skipped rather than
+/// guessed at — except a bitfield, which has no `DW_AT_data_member_location`
+/// at all (its position comes from `DW_AT_data_bit_offset` instead; see
+/// `StructField::bits`).
+fn struct_fields<'a>(
+    dwarf: &Dwarf<'a>,
+    unit: &Unit<'a>,
+    entry: &Entry<'a>,
+    hops: u8,
+    depth: u8,
+) -> gimli::Result<Vec<crate::value::StructField>> {
+    let mut fields = Vec::new();
+    let mut cursor = unit.entries_at_offset(entry.offset())?;
+    cursor.next_dfs()?; // l'entrée du struct/union elle-même
+    while let Some(child) = cursor.next_dfs()? {
+        if child.depth() <= 0 {
+            break;
+        }
+        if child.tag() != gimli::DW_TAG_member {
+            continue;
+        }
+        let Some(name) = string_attr(dwarf, unit, child, gimli::DW_AT_name)? else {
+            continue;
+        };
+        let byte_location = child
+            .attr_value(gimli::DW_AT_data_member_location)
+            .and_then(|v| v.udata_value());
+        // DWARF5's bitfield shape: no `DW_AT_data_member_location` at all,
+        // just a width and a bit offset measured from the start of the
+        // whole struct. The older, storage-unit-relative `DW_AT_bit_offset`
+        // (no `DW_AT_data_bit_offset`) is a different, endianness-dependent
+        // convention this doesn't attempt to reconstruct — such a member is
+        // skipped, same as one with no location at all.
+        let bits = match (
+            child
+                .attr_value(gimli::DW_AT_bit_size)
+                .and_then(|v| v.udata_value()),
+            child
+                .attr_value(gimli::DW_AT_data_bit_offset)
+                .and_then(|v| v.udata_value()),
+        ) {
+            (Some(bit_size), Some(bit_offset)) => Some(crate::value::BitField {
+                bit_offset: bit_offset as u32,
+                bit_size: bit_size as u32,
+            }),
+            _ => None,
+        };
+        let offset = match (byte_location, bits) {
+            (Some(byte_location), _) => byte_location as usize,
+            (None, Some(bits)) => (bits.bit_offset / 8) as usize,
+            (None, None) => continue,
+        };
+        let Some(AttributeValue::UnitRef(type_off)) = child.attr_value(gimli::DW_AT_type) else {
+            continue;
+        };
+        let ty = type_at(dwarf, unit, type_off, hops + 1, depth + 1)?;
+        fields.push(crate::value::StructField {
+            name,
+            offset,
+            ty: Box::new(ty),
+            bits,
+        });
+    }
+    Ok(fields)
+}
+
+/// If `entry` (a struct-shaped entry) is actually a Rust enum carrying data
+/// in at least one variant, its `DW_TAG_variant_part`/`DW_TAG_variant`
+/// children, resolved into `DataEnum`. `None` for a plain struct, class or
+/// union — the lone direct child isn't a `DW_TAG_variant_part` at all.
+///
+/// Shape (confirmed against real `rustc` output, `-g -C opt-level=0`):
+/// the enum's own `DW_TAG_structure_type` has one `DW_TAG_variant_part`
+/// child (`DW_AT_discr` pointing at the discriminant member); that in turn
+/// has the discriminant `DW_TAG_member` (artificial, `DW_AT_data_member_location`
+/// usually `0`) and one `DW_TAG_variant` per enum variant (`DW_AT_discr_value`),
+/// each holding exactly one further `DW_TAG_member` — the variant's own name
+/// (`Move`, or `__0`/`__1`... for a tuple variant, matching `struct_fields`'
+/// own naming) — whose type is a further `DW_TAG_structure_type` with that
+/// variant's payload fields, already offset relative to the *enum's* own
+/// start (not a nested `0`), exactly like any other struct's fields.
+fn data_enum_info<'a>(
+    dwarf: &Dwarf<'a>,
+    unit: &Unit<'a>,
+    entry: &Entry<'a>,
+    hops: u8,
+) -> gimli::Result<Option<crate::value::DataEnum>> {
+    let mut cursor = unit.entries_at_offset(entry.offset())?;
+    cursor.next_dfs()?; // l'entrée du struct elle-même
+    let mut discriminant = None;
+    let mut variants = Vec::new();
+    let mut current_discr_value = None;
+    // Every variant's own payload type (`DW_TAG_structure_type`, holding
+    // that variant's fields) is declared as a SIBLING of `variant_part` —
+    // not a child of it — and resolved separately, through the `DW_AT_type`
+    // offset on the variant's own member (below), not by this traversal.
+    // So once `variant_part`'s own subtree has closed (back to `depth == 1`
+    // a second time), everything else this walk sees — including any
+    // `depth >= 2` entries, which are that sibling struct's own members —
+    // belongs to one of those sibling definitions, not to `variant_part`,
+    // and is skipped rather than misread as another discriminant or variant.
+    let mut in_variant_part = false;
+    let mut seen_variant_part = false;
+    // Rust also uses `variant_part` for *niche-optimized* enums (`Option<&T>`,
+    // `Option<bool>`, `Option<NonZeroU32>`, ...): instead of a separate stored
+    // discriminant, one variant reuses an otherwise-invalid bit pattern of its
+    // own payload, and that variant's `DW_TAG_variant` carries no plain
+    // `DW_AT_discr_value` at all (sometimes none, sometimes a `DW_AT_discr_list`
+    // of ranges) — a shape this function doesn't decode. Silently matching it
+    // against whatever value happens to be read would misreport which variant
+    // is active (confirmed: `Option<&T>` can read back as "None" even when it
+    // actually holds `Some`), which is worse than an honest refusal. So any
+    // variant missing a plain `DW_AT_discr_value` marks the whole type as
+    // unrecognized rather than only dropping that one variant.
+    let mut niche_optimized = false;
+    while let Some(child) = cursor.next_dfs()? {
+        let depth = child.depth();
+        if depth <= 0 {
+            break;
+        }
+        if depth == 1 {
+            if !seen_variant_part {
+                if child.tag() != gimli::DW_TAG_variant_part {
+                    // Pas un enum à données : un struct ordinaire.
+                    return Ok(None);
+                }
+                seen_variant_part = true;
+                in_variant_part = true;
+            } else {
+                in_variant_part = false;
+            }
+            continue;
+        }
+        if !in_variant_part {
+            continue;
+        }
+        if depth == 2 && child.tag() == gimli::DW_TAG_member {
+            let offset = child
+                .attr_value(gimli::DW_AT_data_member_location)
+                .and_then(|v| v.udata_value())
+                .unwrap_or(0) as usize;
+            if let Some(AttributeValue::UnitRef(type_off)) = child.attr_value(gimli::DW_AT_type) {
+                let ty = type_at(dwarf, unit, type_off, hops + 1, 1)?;
+                discriminant = Some((Box::new(ty), offset));
+            }
+            continue;
+        }
+        if depth == 2 && child.tag() == gimli::DW_TAG_variant {
+            current_discr_value = match child.attr_value(gimli::DW_AT_discr_value) {
+                Some(AttributeValue::Sdata(v)) => Some(v as i128),
+                Some(AttributeValue::Udata(v)) => Some(v as i128),
+                Some(other) => other.udata_value().map(|v| v as i128),
+                None => {
+                    niche_optimized = true;
+                    None
+                }
+            };
+            continue;
+        }
+        if depth == 3 && child.tag() == gimli::DW_TAG_member {
+            let Some(name) = string_attr(dwarf, unit, child, gimli::DW_AT_name)? else {
+                continue;
+            };
+            let Some(AttributeValue::UnitRef(type_off)) = child.attr_value(gimli::DW_AT_type)
+            else {
+                continue;
+            };
+            let Some(discr_value) = current_discr_value else {
+                continue;
+            };
+            // `depth: 0` here, not `depth + 1`: the payload struct's own
+            // fields are exactly what `enum_data_static` needs decoded, the
+            // same way a static's own top-level struct type gets its fields
+            // expanded. There are only ever a handful of variants, each
+            // with a handful of fields, so this can't blow up the way
+            // expanding every nested struct everywhere did.
+            let payload_ty = type_at(dwarf, unit, type_off, hops + 1, 0)?;
+            variants.push(crate::value::DataVariant {
+                name,
+                discr_value,
+                fields: payload_ty.fields,
+            });
+        }
+    }
+    if niche_optimized {
+        return Ok(None);
+    }
+    let Some((discriminant, discriminant_offset)) = discriminant else {
+        return Ok(None);
+    };
+    Ok(Some(crate::value::DataEnum {
+        discriminant,
+        discriminant_offset,
+        variants,
+    }))
+}
+
+/// The byte offset and type of the direct `DW_TAG_member` child of `entry`
+/// (a struct, class or union) named `field`, or `None` if it has no such
+/// member. Used by `vec_info` to walk a known, fixed chain of single-purpose
+/// wrapper structs one named field at a time, instead of the general,
+/// depth-limited `struct_fields`.
+fn member<'a>(
+    dwarf: &Dwarf<'a>,
+    unit: &Unit<'a>,
+    entry: &Entry<'a>,
+    field: &str,
+) -> gimli::Result<Option<(usize, UnitOffset<usize>)>> {
+    let mut cursor = unit.entries_at_offset(entry.offset())?;
+    cursor.next_dfs()?; // l'entrée elle-même
+    while let Some(child) = cursor.next_dfs()? {
+        if child.depth() <= 0 {
+            break;
+        }
+        if child.tag() != gimli::DW_TAG_member {
+            continue;
+        }
+        if string_attr(dwarf, unit, child, gimli::DW_AT_name)?.as_deref() != Some(field) {
+            continue;
+        }
+        let offset = child
+            .attr_value(gimli::DW_AT_data_member_location)
+            .and_then(|v| v.udata_value())
+            .unwrap_or(0) as usize;
+        let Some(AttributeValue::UnitRef(type_off)) = child.attr_value(gimli::DW_AT_type) else {
+            continue;
+        };
+        return Ok(Some((offset, type_off)));
+    }
+    Ok(None)
+}
+
+/// Recognises `alloc::vec::Vec<T>`'s current internal layout well enough to
+/// locate its length and its heap-data pointer, and the element type `T`.
+///
+/// This is **not a stable ABI** — `Vec`'s own internal fields have changed
+/// shape across rustc versions before (an older compiler had `Unique<T>` and
+/// a plain `cap: usize` directly on `RawVec`; the one this was written
+/// against, read with `readelf --debug-dump=info` on a real compiled probe,
+/// nests a `RawVecInner<A>` in between, type-erased to `*mut u8` regardless
+/// of `T`). So rather than assume fixed byte offsets, this walks the real
+/// field names one hop at a time —
+/// `Vec` → `buf` (`RawVec<T, A>`) → `inner` (`RawVecInner<A>`) → `ptr`
+/// (`Unique<u8>`) → `pointer` (`NonNull<u8>`) → `pointer` (a raw pointer) —
+/// and gives up cleanly (`Ok(None)`, the same as for a type that was never a
+/// `Vec` at all) the moment a step doesn't match what was found by
+/// probing, rather than misreading some other struct's unrelated fields as
+/// `Vec`'s own. The element type itself comes from `Vec`'s own
+/// `DW_TAG_template_type_parameter` named `T` — not from the type-erased
+/// pointer, which has already lost it.
+///
+/// Each hop here is a single, fixed, named field — never the general
+/// recursion `struct_fields` limits with `depth` — so this can't reintroduce
+/// the combinatorial blow-up that guards against: there are exactly six
+/// hops, known ahead of time, not an open-ended walk through whatever types
+/// happen to nest inside one another.
+fn vec_info<'a>(
+    dwarf: &Dwarf<'a>,
+    unit: &Unit<'a>,
+    entry: &Entry<'a>,
+    hops: u8,
+) -> gimli::Result<Option<crate::value::VecLayout>> {
+    let Some((len_offset, len_type_off)) = member(dwarf, unit, entry, "len")? else {
+        return Ok(None);
+    };
+    let len_ty = type_at(dwarf, unit, len_type_off, hops + 1, 1)?;
+    if len_ty.class != Class::Unsigned {
+        return Ok(None);
+    }
+
+    let Some((buf_offset, buf_type_off)) = member(dwarf, unit, entry, "buf")? else {
+        return Ok(None);
+    };
+    let buf_entry = unit.entry(buf_type_off)?;
+    let Some((inner_offset, inner_type_off)) = member(dwarf, unit, &buf_entry, "inner")? else {
+        return Ok(None);
+    };
+    let inner_entry = unit.entry(inner_type_off)?;
+    let Some((ptr_offset, ptr_type_off)) = member(dwarf, unit, &inner_entry, "ptr")? else {
+        return Ok(None);
+    };
+    let unique_entry = unit.entry(ptr_type_off)?;
+    let Some((pointer1_offset, pointer1_type_off)) = member(dwarf, unit, &unique_entry, "pointer")?
+    else {
+        return Ok(None);
+    };
+    let nonnull_entry = unit.entry(pointer1_type_off)?;
+    let Some((pointer2_offset, pointer2_type_off)) =
+        member(dwarf, unit, &nonnull_entry, "pointer")?
+    else {
+        return Ok(None);
+    };
+    let raw_ptr_entry = unit.entry(pointer2_type_off)?;
+    if raw_ptr_entry.tag() != gimli::DW_TAG_pointer_type {
+        return Ok(None);
+    }
+    // `usize` and a pointer are always the same width on a given target (4
+    // bytes on 32-bit, 8 on 64-bit) — read it from the pointer itself rather
+    // than assuming 64-bit, so this works the same on either.
+    let width = raw_ptr_entry
+        .attr_value(gimli::DW_AT_byte_size)
+        .and_then(|v| v.udata_value())
+        .unwrap_or(8) as usize;
+    if len_ty.size != width {
+        return Ok(None);
+    }
+
+    let mut element_type_off = None;
+    let mut cursor = unit.entries_at_offset(entry.offset())?;
+    cursor.next_dfs()?;
+    while let Some(child) = cursor.next_dfs()? {
+        if child.depth() <= 0 {
+            break;
+        }
+        if child.tag() != gimli::DW_TAG_template_type_parameter {
+            continue;
+        }
+        if string_attr(dwarf, unit, child, gimli::DW_AT_name)?.as_deref() != Some("T") {
+            continue;
+        }
+        if let Some(AttributeValue::UnitRef(off)) = child.attr_value(gimli::DW_AT_type) {
+            element_type_off = Some(off);
+        }
+        break;
+    }
+    let Some(element_type_off) = element_type_off else {
+        return Ok(None);
+    };
+    // `depth: 0`, same reasoning as `data_enum_info`'s payload resolution:
+    // this is the one scalar type `vec_static`/`vec_static_live` need to
+    // decode each element with, not a jumping-off point for more recursion.
+    let element = type_at(dwarf, unit, element_type_off, hops + 1, 0)?;
+    if element.class == Class::Other {
+        // Only a scalar element is supported for now — same scope
+        // `array_static` started with.
+        return Ok(None);
+    }
+
+    Ok(Some(crate::value::VecLayout {
+        len_offset,
+        ptr_offset: buf_offset + inner_offset + ptr_offset + pointer1_offset + pointer2_offset,
+        width,
+        element: Box::new(element),
+    }))
+}
+
+/// `[T; N]` : taille = taille de T × N. Rust nests arrays of arrays (one
+/// `DW_TAG_subrange_type` per `DW_TAG_array_type`), handled by plain
+/// recursion through `type_at`; a C/C++ `T m[3][2]` is one `DW_TAG_array_type`
+/// with several `DW_TAG_subrange_type` children instead, flattened here into
+/// one long row-major array of `T` (see the comment below).
 fn array_type<'a>(
     dwarf: &Dwarf<'a>,
     unit: &Unit<'a>,
     entry: &Entry<'a>,
     hops: u8,
+    depth: u8,
 ) -> gimli::Result<ScalarType> {
+    // Unlike a struct field or a pointer's pointee, an array's element does
+    // NOT advance `depth`: an array can't be cyclic the way a pointer can
+    // (that's what `hops` guards against separately) and nesting more arrays
+    // around a type can't by itself cause the combinatorial struct-field
+    // blow-up `depth` exists to prevent — only crossing INTO a struct's own
+    // fields can, and `struct_fields` still always does that at `depth + 1`,
+    // regardless of this. So a top-level (`depth == 0`) array of structs —
+    // `static GRID: [Point; 4]` — gets its element's fields populated, same
+    // as a plain top-level struct static would; an array reached by
+    // recursing through something else (a struct field, another container)
+    // keeps whatever `depth >= 1` it was handed, so its element's fields
+    // stay unexpanded, same as today.
     let element = match entry.attr_value(gimli::DW_AT_type) {
-        Some(AttributeValue::UnitRef(off)) => type_at(dwarf, unit, off, hops + 1)?,
+        Some(AttributeValue::UnitRef(off)) => type_at(dwarf, unit, off, hops + 1, depth)?,
         _ => return Ok(unknown_type()),
     };
 
-    let mut count = None;
+    // Rust always nests ([[i32; 2]; 3] is an array-of-arrays, one
+    // `DW_TAG_subrange_type` per `DW_TAG_array_type`), but C/C++'s
+    // `int m[3][2]` is a *single* `DW_TAG_array_type` with one
+    // `DW_TAG_subrange_type` child per dimension, sharing one element type —
+    // so every dimension's count is multiplied together here, flattening a
+    // multi-dimensional C array into one long row-major scalar array (index
+    // `[r][c]` is flat index `r * 2 + c`), rather than only reading the
+    // first dimension and silently under-counting (and under-sizing) the
+    // rest.
+    let mut count: usize = 1;
+    let mut any_subrange = false;
     let mut cursor = unit.entries_at_offset(entry.offset())?;
     cursor.next_dfs()?; // l'entrée du tableau elle-même
     while let Some(child) = cursor.next_dfs()? {
@@ -630,7 +1085,7 @@ fn array_type<'a>(
             break;
         }
         if child.tag() == gimli::DW_TAG_subrange_type {
-            count = child
+            let dim = child
                 .attr_value(gimli::DW_AT_count)
                 .and_then(|v| v.udata_value())
                 .or_else(|| {
@@ -638,17 +1093,22 @@ fn array_type<'a>(
                         .attr_value(gimli::DW_AT_upper_bound)
                         .and_then(|v| v.udata_value())
                         .map(|upper| upper + 1)
-                });
-            break;
+                })
+                .unwrap_or(0);
+            count *= dim as usize;
+            any_subrange = true;
         }
     }
-
-    let count = count.unwrap_or(0) as usize;
+    let count = if any_subrange { count } else { 0 };
     Ok(ScalarType {
         name: format!("[{}; {count}]", element.name),
         class: Class::Other,
         size: element.size * count,
         variants: Vec::new(),
+        element: Some(Box::new(element)),
+        fields: Vec::new(),
+        data_enum: None,
+        vec: None,
     })
 }
 

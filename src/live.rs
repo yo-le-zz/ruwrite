@@ -25,36 +25,10 @@ use crate::patch::Patch;
 #[cfg(target_os = "linux")]
 pub(crate) fn apply(image: &[u8], pid: u32, patches: &[Patch]) -> Result<usize> {
     use crate::error::hex;
-    use std::fs::{self, OpenOptions};
-    use std::os::unix::fs::{FileExt, MetadataExt};
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::FileExt;
 
-    let file = object::File::parse(image)
-        .map_err(|e| Error::Live(format!("cannot re-parse the image: {e}")))?;
-    let segments = load_segments(&file);
-    if segments.is_empty() {
-        return Err(Error::Live(
-            "the executable has no loadable segment (not a normal ELF executable?)".into(),
-        ));
-    }
-
-    // Le binaire réellement exécuté, même s'il a été remplacé sur disque depuis.
-    let exe_inode = fs::metadata(format!("/proc/{pid}/exe"))
-        .map_err(|e| Error::Live(format!("cannot inspect process {pid}: {e}")))?
-        .ino();
-    let maps = fs::read_to_string(format!("/proc/{pid}/maps"))
-        .map_err(|e| Error::Live(format!("cannot read the memory map of process {pid}: {e}")))?;
-    let mappings: Vec<Mapping> = maps
-        .lines()
-        .filter_map(Mapping::parse)
-        .filter(|m| m.inode == exe_inode)
-        .collect();
-    if mappings.is_empty() {
-        return Err(Error::Live(format!(
-            "process {pid} does not appear to be running this executable (no matching mapping)"
-        )));
-    }
-
-    let bias = load_bias(&segments, &mappings)?;
+    let (segments, bias) = locate_process(image, pid)?;
 
     let mem = OpenOptions::new()
         .read(true)
@@ -111,6 +85,112 @@ pub(crate) fn apply(image: &[u8], pid: u32, patches: &[Patch]) -> Result<usize> 
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn apply(_image: &[u8], _pid: u32, _patches: &[Patch]) -> Result<usize> {
+    Err(Error::unsupported("hot patching", std::env::consts::OS))
+}
+
+/// The loadable segments of `image` and the load bias of the process `pid`
+/// actually running it — the same resolution `apply` does, factored out so
+/// a live *read* (no write) can reuse it: `vec_static_live` needs to locate
+/// a `static`'s bias-adjusted address the same way a patch does, just to
+/// read it rather than to write it.
+#[cfg(target_os = "linux")]
+fn locate_process(image: &[u8], pid: u32) -> Result<(Vec<Segment>, i64)> {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    let file = object::File::parse(image)
+        .map_err(|e| Error::Live(format!("cannot re-parse the image: {e}")))?;
+    let segments = load_segments(&file);
+    if segments.is_empty() {
+        return Err(Error::Live(
+            "the executable has no loadable segment (not a normal ELF executable?)".into(),
+        ));
+    }
+
+    // Le binaire réellement exécuté, même s'il a été remplacé sur disque depuis.
+    let exe_inode = fs::metadata(format!("/proc/{pid}/exe"))
+        .map_err(|e| Error::Live(format!("cannot inspect process {pid}: {e}")))?
+        .ino();
+    let maps = fs::read_to_string(format!("/proc/{pid}/maps"))
+        .map_err(|e| Error::Live(format!("cannot read the memory map of process {pid}: {e}")))?;
+    let mappings: Vec<Mapping> = maps
+        .lines()
+        .filter_map(Mapping::parse)
+        .filter(|m| m.inode == exe_inode)
+        .collect();
+    if mappings.is_empty() {
+        return Err(Error::Live(format!(
+            "process {pid} does not appear to be running this executable (no matching mapping)"
+        )));
+    }
+
+    let bias = load_bias(&segments, &mappings)?;
+    Ok((segments, bias))
+}
+
+/// Reads `len` bytes of a `static` (identified by `vaddr`, its as-linked
+/// virtual address — `DwStatic::address`, not a file offset: a `static`
+/// with no initial value lives in `.bss`, which has no byte range in the
+/// file at all, but always has a linked address) from the live memory of
+/// process `pid`, which must be running the executable whose bytes are
+/// `image`.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_static(image: &[u8], pid: u32, vaddr: u64, len: usize) -> Result<Vec<u8>> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::FileExt;
+
+    let (_segments, bias) = locate_process(image, pid)?;
+    let address = (vaddr as i64 + bias) as u64;
+    let mem = OpenOptions::new()
+        .read(true)
+        .open(format!("/proc/{pid}/mem"))
+        .map_err(|e| {
+            Error::Live(format!(
+                "cannot open /proc/{pid}/mem for reading: {e} \
+                 (the target must belong to you and ptrace must be allowed)"
+            ))
+        })?;
+    let mut buf = vec![0u8; len];
+    mem.read_exact_at(&mut buf, address)
+        .map_err(|e| Error::Live(format!("cannot read {len} bytes at {address:#x}: {e}")))?;
+    Ok(buf)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn read_static(_image: &[u8], _pid: u32, _vaddr: u64, _len: usize) -> Result<Vec<u8>> {
+    Err(Error::unsupported("hot patching", std::env::consts::OS))
+}
+
+/// Reads `len` bytes at an *absolute*, already-live runtime address in
+/// process `pid` — unlike [`read_static`], not relative to the executable's
+/// file layout at all. Used to follow a `Vec`'s own heap-data pointer, which
+/// is already a real runtime address the moment it's read out of the
+/// `static` itself, not something to re-derive a load bias for.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_absolute(pid: u32, address: u64, len: usize) -> Result<Vec<u8>> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::FileExt;
+
+    let mem = OpenOptions::new()
+        .read(true)
+        .open(format!("/proc/{pid}/mem"))
+        .map_err(|e| {
+            Error::Live(format!(
+                "cannot open /proc/{pid}/mem for reading: {e} \
+                 (the target must belong to you and ptrace must be allowed)"
+            ))
+        })?;
+    let mut buf = vec![0u8; len];
+    mem.read_exact_at(&mut buf, address).map_err(|e| {
+        Error::Live(format!(
+            "cannot read {len} bytes at {address:#x} in process {pid}: {e}"
+        ))
+    })?;
+    Ok(buf)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn read_absolute(_pid: u32, _address: u64, _len: usize) -> Result<Vec<u8>> {
     Err(Error::unsupported("hot patching", std::env::consts::OS))
 }
 

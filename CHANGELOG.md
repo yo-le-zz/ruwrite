@@ -1,5 +1,93 @@
 # Changelog
 
+## v0.6.0
+
+### Added
+- **`array_static` / `set_array_element`: reading and rewriting one element
+  of a fixed-size array, by index.** `set_static_bytes` already let you
+  overwrite a `[T; N]` static, but only as one undifferentiated blob of raw
+  bytes you had to lay out and bounds-check yourself. `array_static` decodes
+  every element through the array's own element type (same `Value`
+  encode/decode machinery as every scalar `static`), and `set_array_element`
+  writes a single element in place after checking both that `index` is in
+  range and that the value's type matches the array's element type —
+  neither of which `set_static_bytes` could tell you about. Works the same
+  way in Rust (`[i32; 4]`) and C/C++ (`int[4]`), including a C/C++
+  multi-dimensional array (`int grid[3][2]`), flattened row-major
+  (`grid[r][c]` is flat index `r * cols + c`) and a Rust nested
+  array-of-arrays.
+- **`struct_static` / `set_struct_field`: reading and rewriting one field of
+  a struct, class or union, by name.** Same idea as the array support above,
+  applied to `DW_TAG_member`: `struct_static` returns every scalar field's
+  current value (a nested struct/array/enum field is left out, since
+  there's no `Value` variant to hold one in — not guessed at, not an
+  error), and `set_struct_field` writes one named field after checking it
+  exists and that the value's type matches. Works in Rust, C and C++.
+- **`array_element_fields` / `set_array_element_field`: reading and
+  rewriting one field of one element of a fixed-size array of structs**
+  (`static GRID: [Point; 4]`), by index and field name — the gap the two
+  above each left on their own (one handles arrays of scalars, the other a
+  struct's own scalar fields, neither an array *of* structs). Same
+  scalar-only, bitfield-skipping rules as `struct_static`/
+  `set_struct_field`, applied to one chosen element instead of a whole
+  struct `static`. Works the same way in Rust and C/C++.
+- **`struct_bitfield` / `set_struct_bitfield`: reading and rewriting a C/C++
+  bitfield member (`unsigned int b : 5;`) without disturbing its siblings.**
+  A bitfield shares its storage with neighbouring bits, so
+  `struct_static`/`set_struct_field` (and `set_static_bytes`) can't touch it
+  safely; these two work in bits instead of bytes, sign-extend a signed
+  field on read, and range-check against the field's own bit width
+  (signed or unsigned) on write. Needs DWARF5's `DW_AT_data_bit_offset`; an
+  older compiler's storage-unit-relative `DW_AT_bit_offset` reports the
+  member as not found rather than risk an endianness-dependent guess. No
+  Rust equivalent — Rust has no bitfield syntax.
+- **`enum_variant_name` / `enum_data_static` / `set_enum_variant_field`:
+  reading and rewriting a data-carrying Rust enum** (`enum Msg { Quit, Move
+  { x: i32, y: i32 }, Write(i32) }`) — as opposed to the fieldless kind
+  `enum_static`/`set_enum` already handled. `enum_variant_name` says which
+  variant is currently active; `enum_data_static` gives that variant's
+  scalar fields alongside it (a nested struct/array/enum field, or a
+  bitfield, is left out, same as `struct_static`); `set_enum_variant_field`
+  rewrites one of those fields by name. There's no way to switch which
+  variant is active through this API — that would also need every field of
+  the new variant given a value and the hidden discriminant rewritten, all
+  at once, which is `set_static_bytes`'s job. Rust only; a C/C++ tagged
+  union is a hand-written pattern, not a single construct to recognise. A
+  niche-optimized enum (`Option<&T>`, `Option<bool>`,
+  `Option<NonZeroU32>`...), which reuses an invalid bit pattern of its own
+  payload instead of a separate discriminant, is cleanly refused
+  (`Error::TypeMismatch`) rather than decoded — this is a different DWARF
+  shape (a `DW_TAG_variant` with no plain `DW_AT_discr_value`) that isn't
+  recognised yet, and guessing at it risks reporting the wrong variant with
+  full confidence rather than erroring honestly.
+- **`vec_static` / `vec_static_live`: reading a Rust `Vec<T>`'s own
+  elements**, straight out of a running program, as an ordinary
+  `Vec<Value>` to use like any other — the first API here that reads data
+  that doesn't live in the compiled file at all. A `Vec`'s contents are
+  heap-allocated at runtime (there's no stable `const` way to push into one
+  at compile time), so `vec_static` — which only ever reads the compiled
+  file — is almost always empty wherever it's found; `vec_static_live(pid,
+  name)` reads the same `Vec` from the live memory of a running process
+  instead, following its real, currently-allocated heap pointer, and is
+  where this is actually useful. `Vec<T>`'s internal layout isn't a stable
+  ABI, so this is recognised by walking its real field names and nesting
+  as read from DWARF (`buf` → `RawVec` → `RawVecInner` → `Unique` →
+  `NonNull` → a raw pointer, plus `len`), not by assuming fixed byte
+  offsets — and refuses cleanly, rather than guessing, the moment a step
+  doesn't match. Scalar elements only, for now (a `Vec<Point>` isn't
+  supported yet); Rust only — there's no equivalent dynamic-array type
+  built into C/C++ to recognise uniformly.
+
+### Fixed
+- Preparing this release surfaced a real hang: building a type's full field
+  tree recursively, with no depth limit of its own, could blow up on a
+  deeply- and widely-nested standard-library type (`String`, `Vec`, and
+  the like) reachable from an ordinary function's local variables — not
+  just from a `struct_static`-targeted static. Type resolution now only
+  expands a struct's fields one level deep (its own, immediate fields),
+  never a field's own nested fields, which is all any of these APIs ever
+  needed in the first place.
+
 ## v0.5.3
 
 ### Added

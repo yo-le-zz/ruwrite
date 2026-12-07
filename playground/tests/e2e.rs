@@ -205,6 +205,181 @@ fn an_unknown_variant_name_is_refused() {
 }
 
 #[test]
+fn rewrites_one_element_of_a_fixed_size_array_static() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    assert_eq!(
+        exe.array_static("SCORES").unwrap(),
+        vec![
+            Value::i32(10),
+            Value::i32(20),
+            Value::i32(30),
+            Value::i32(40)
+        ]
+    );
+
+    exe.set_array_element("SCORES", 2, Value::i32(999)).unwrap();
+    exe.commit().unwrap();
+    assert_eq!(t.run()["scores"], "10,20,999,40");
+}
+
+#[test]
+fn an_out_of_range_array_index_is_refused() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    assert!(matches!(
+        exe.set_array_element("SCORES", 4, Value::i32(0)),
+        Err(Error::ValueOutOfRange { .. })
+    ));
+    // Not an array at all.
+    assert!(matches!(
+        exe.set_array_element("LIMIT", 0, Value::i32(0)),
+        Err(Error::TypeMismatch { .. })
+    ));
+}
+
+#[test]
+fn rewrites_one_field_of_a_struct_static_by_name() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    assert_eq!(
+        exe.struct_static("ORIGIN").unwrap(),
+        vec![
+            ("x".to_string(), Value::i32(3)),
+            ("y".to_string(), Value::i32(4))
+        ]
+    );
+
+    exe.set_struct_field("ORIGIN", "y", 99).unwrap();
+    exe.commit().unwrap();
+    assert_eq!(t.run()["origin"], "(3,99)");
+}
+
+#[test]
+fn struct_static_skips_a_field_that_is_not_a_scalar() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    // `inner: [i32; 2]` is left out: `struct_static` only ever decodes a
+    // field into a `Value`, which has no array/struct variant of its own.
+    assert_eq!(
+        exe.struct_static("BOXED").unwrap(),
+        vec![("tag".to_string(), Value::i32(1))]
+    );
+    assert!(matches!(
+        exe.set_struct_field("BOXED", "inner", Value::i32(0)),
+        Err(Error::TypeMismatch { .. })
+    ));
+}
+
+#[test]
+fn an_unknown_struct_field_name_is_refused() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    assert!(matches!(
+        exe.set_struct_field("ORIGIN", "z", 0),
+        Err(Error::NotFound { .. })
+    ));
+    // Not a struct at all.
+    assert!(matches!(
+        exe.set_struct_field("LIMIT", "x", 0),
+        Err(Error::TypeMismatch { .. })
+    ));
+}
+
+#[test]
+fn rewrites_one_field_of_one_element_of_an_array_of_structs() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    assert_eq!(
+        exe.array_element_fields("GRID", 0).unwrap(),
+        vec![
+            ("x".to_string(), Value::i32(1)),
+            ("y".to_string(), Value::i32(2))
+        ]
+    );
+    assert_eq!(
+        exe.array_element_fields("GRID", 2).unwrap(),
+        vec![
+            ("x".to_string(), Value::i32(5)),
+            ("y".to_string(), Value::i32(6))
+        ]
+    );
+
+    exe.set_array_element_field("GRID", 1, "y", 400).unwrap();
+    exe.commit().unwrap();
+    assert_eq!(t.run()["grid"], "(1,2),(3,400),(5,6)");
+}
+
+#[test]
+fn an_out_of_range_array_of_structs_index_is_refused() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    assert!(matches!(
+        exe.array_element_fields("GRID", 9),
+        Err(Error::ValueOutOfRange { .. })
+    ));
+    assert!(matches!(
+        exe.set_array_element_field("GRID", 9, "x", 0),
+        Err(Error::ValueOutOfRange { .. })
+    ));
+}
+
+#[test]
+fn an_unknown_array_of_structs_field_name_is_refused() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    assert!(matches!(
+        exe.set_array_element_field("GRID", 0, "z", 0),
+        Err(Error::NotFound { .. })
+    ));
+    // Not an array of structs at all.
+    assert!(matches!(
+        exe.array_element_fields("SCORES", 0),
+        Err(Error::TypeMismatch { .. })
+    ));
+}
+
+#[test]
+fn reads_the_active_variant_and_fields_of_a_data_carrying_enum_static() {
+    let t = Copy::of(TARGET);
+    let exe = t.open();
+    assert_eq!(exe.enum_variant_name("MSG").unwrap(), "Write".to_string());
+    assert_eq!(
+        exe.enum_data_static("MSG").unwrap(),
+        (
+            "Write".to_string(),
+            vec![("__0".to_string(), Value::i32(42))]
+        )
+    );
+}
+
+#[test]
+fn rewrites_one_field_of_the_active_variant_of_a_data_carrying_enum() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+
+    exe.set_enum_variant_field("MSG", "__0", 99).unwrap();
+    exe.commit().unwrap();
+    assert_eq!(t.run()["msg"], "write 99");
+}
+
+#[test]
+fn an_unknown_data_enum_variant_field_is_refused() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    // "x"/"y" belong to `Move`, not the currently active `Write` variant.
+    assert!(matches!(
+        exe.set_enum_variant_field("MSG", "x", 0),
+        Err(Error::NotFound { .. })
+    ));
+    // Not a data-carrying enum at all.
+    assert!(matches!(
+        exe.enum_variant_name("LIMIT"),
+        Err(Error::TypeMismatch { .. })
+    ));
+}
+
+#[test]
 fn rejects_values_that_do_not_fit() {
     let t = Copy::of(TARGET);
     let mut exe = t.open();
@@ -450,6 +625,33 @@ fn patches_a_running_process() {
     assert_eq!(again.patches, 0);
     // Le fichier sur disque n'a pas été touché.
     assert_eq!(fs::read(&t.path).unwrap(), fs::read(HOT).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reads_a_vec_populated_at_runtime_from_a_running_process() {
+    let t = Copy::of(HOT);
+    let mut child = Command::new(&t.path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // On attend qu'il ait eu le temps de remplir VEC_DATA avant la boucle.
+    let mut lines = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok);
+    next_value(&mut lines);
+
+    let exe = t.open();
+    // Lu depuis le fichier : un `Vec` ne peut être rempli qu'à l'exécution,
+    // donc toujours vide tel que compilé.
+    assert_eq!(exe.vec_static("VEC_DATA").unwrap(), Vec::<Value>::new());
+    assert_eq!(
+        exe.vec_static_live(child.id(), "VEC_DATA").unwrap(),
+        vec![Value::i32(10), Value::i32(20), Value::i32(30)]
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(target_os = "linux")]

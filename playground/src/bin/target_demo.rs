@@ -24,6 +24,40 @@ enum Color {
 
 static COLOR: Color = Color::Green;
 
+static SCORES: [i32; 4] = [10, 20, 30, 40];
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+static ORIGIN: Point = Point { x: 3, y: 4 };
+
+struct Boxed {
+    tag: i32,
+    inner: [i32; 2],
+}
+
+static BOXED: Boxed = Boxed {
+    tag: 1,
+    inner: [2, 3],
+};
+
+static GRID: [Point; 3] = [
+    Point { x: 1, y: 2 },
+    Point { x: 3, y: 4 },
+    Point { x: 5, y: 6 },
+];
+
+#[allow(dead_code)]
+enum Msg {
+    Quit,
+    Move { x: i32, y: i32 },
+    Write(i32),
+}
+
+static MSG: Msg = Msg::Write(42);
+
 #[protect(protected)]
 static SECRET: i32 = 1234;
 
@@ -139,6 +173,37 @@ fn main() {
             Color::Red => "Red",
             Color::Green => "Green",
             Color::Blue => "Blue",
+        }
+    );
+    println!(
+        "scores={}",
+        black_box(&SCORES)
+            .iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    println!("origin=({},{})", black_box(&ORIGIN).x, black_box(&ORIGIN).y);
+    println!(
+        "grid={}",
+        black_box(&GRID)
+            .iter()
+            .map(|p| format!("({},{})", p.x, p.y))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    println!(
+        "boxed={},{},{}",
+        black_box(&BOXED).tag,
+        black_box(&BOXED).inner[0],
+        black_box(&BOXED).inner[1]
+    );
+    println!(
+        "msg={}",
+        match black_box(&MSG) {
+            Msg::Quit => "quit".to_string(),
+            Msg::Move { x, y } => format!("move {x} {y}"),
+            Msg::Write(n) => format!("write {n}"),
         }
     );
     println!("compute={}", compute());

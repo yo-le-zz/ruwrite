@@ -956,7 +956,14 @@ impl Executable {
     /// widened to `i128` so it reads correctly whatever the underlying
     /// type's own width and signedness are.
     fn discriminant_of(&self, st: &DwStatic) -> Result<i128> {
-        let bytes = self.slice(self.static_offset(st)?, st.ty.size as u64)?;
+        self.read_discriminant(self.static_offset(st)?, st.ty.size)
+    }
+
+    /// Reads a `size`-byte integer at `address` and sign-extends it to
+    /// `i128` — shared by a fieldless enum's own discriminant (the whole
+    /// `static`) and a data-carrying enum's (one field within it).
+    fn read_discriminant(&self, address: u64, size: usize) -> Result<i128> {
+        let bytes = self.slice(address, size as u64)?;
         let mut le = bytes.to_vec();
         if self.endian() == Endian::Big {
             le.reverse();
@@ -968,6 +975,573 @@ impl Executable {
         // back negative, not as a huge positive number.
         let shift = (16 - le.len()) * 8;
         Ok((i128::from_le_bytes(buf) << shift) >> shift)
+    }
+
+    /// Every element of a fixed-size array `static` (`[T; N]`), decoded
+    /// element-by-element as `T` — scalar element types only (`bool`,
+    /// an integer, a float or `char`; not nested arrays, structs or
+    /// enums). Use `set_array_element` to rewrite one of them.
+    pub fn array_static(&self, name: &str) -> Result<Vec<Value>> {
+        let st = self.find_static(name)?.clone();
+        let element = self.array_element(&st)?;
+        let bytes = self.slice(self.static_offset(&st)?, st.ty.size as u64)?;
+        bytes
+            .chunks_exact(element.size)
+            .map(|chunk| Value::decode(chunk, element, self.endian()))
+            .collect()
+    }
+
+    /// Queues a new value for one element of a fixed-size array `static`
+    /// (`[T; N]`), by index — same width and category as every other
+    /// element (`T` itself), checked the same way `set_static` checks a
+    /// plain scalar.
+    pub fn set_array_element(
+        &mut self,
+        name: &str,
+        index: usize,
+        value: Value,
+    ) -> Result<&mut Self> {
+        let st = self.find_static(name)?.clone();
+        let element = self.array_element(&st)?.clone();
+        let count = st.ty.size / element.size;
+        if index >= count {
+            return Err(Error::ValueOutOfRange {
+                value: index.to_string(),
+                target: format!("index into a {count}-element array"),
+            });
+        }
+        let old = Value::decode(
+            self.slice(
+                self.static_offset(&st)? + (index * element.size) as u64,
+                element.size as u64,
+            )?,
+            &element,
+            self.endian(),
+        )?;
+        let bytes = value.encode(&element, self.endian())?;
+        let offset = self.static_offset(&st)? + (index * element.size) as u64;
+        let address = st.address + (index * element.size) as u64;
+        self.push_patch(
+            offset,
+            Some(address),
+            bytes,
+            format!("static {}[{index}]: {old} -> {value}", st.name),
+        )?;
+        Ok(self)
+    }
+
+    /// `st`'s element type, failing if it isn't actually a fixed-size array.
+    fn array_element<'s>(&self, st: &'s DwStatic) -> Result<&'s ScalarType> {
+        st.ty.element.as_deref().ok_or_else(|| Error::TypeMismatch {
+            target: st.ty.name.clone(),
+            expected: "a fixed-size array",
+            got: "a different type",
+        })
+    }
+
+    /// Every scalar field of one element of a fixed-size array of structs
+    /// (`static GRID: [Point; 4]`), by index — same scalar-only, bitfield-
+    /// skipping rules as [`Self::struct_static`], applied to `GRID[index]`
+    /// instead of to a whole struct `static`.
+    pub fn array_element_fields(&self, name: &str, index: usize) -> Result<Vec<(String, Value)>> {
+        let st = self.find_static(name)?.clone();
+        let element = self.array_element(&st)?.clone();
+        let count = st.ty.size / element.size;
+        if index >= count {
+            return Err(Error::ValueOutOfRange {
+                value: index.to_string(),
+                target: format!("index into a {count}-element array"),
+            });
+        }
+        if element.fields.is_empty() {
+            return Err(Error::TypeMismatch {
+                target: element.name.clone(),
+                expected: "an array of structs, classes or unions",
+                got: "a different element type",
+            });
+        }
+        let base = self.static_offset(&st)? + (index * element.size) as u64;
+        element
+            .fields
+            .iter()
+            .filter(|field| field.ty.class != Class::Other && field.bits.is_none())
+            .map(|field| {
+                let bytes = self.slice(base + field.offset as u64, field.ty.size as u64)?;
+                let value = Value::decode(bytes, &field.ty, self.endian())?;
+                Ok((field.name.clone(), value))
+            })
+            .collect()
+    }
+
+    /// Queues a new value for one scalar field of one element of a
+    /// fixed-size array of structs (`GRID[index].field`) — same checks as
+    /// [`Self::set_struct_field`], applied to that one array element.
+    pub fn set_array_element_field(
+        &mut self,
+        name: &str,
+        index: usize,
+        field: &str,
+        value: impl Into<Value>,
+    ) -> Result<&mut Self> {
+        let value = value.into();
+        let st = self.find_static(name)?.clone();
+        let element = self.array_element(&st)?.clone();
+        let count = st.ty.size / element.size;
+        if index >= count {
+            return Err(Error::ValueOutOfRange {
+                value: index.to_string(),
+                target: format!("index into a {count}-element array"),
+            });
+        }
+        if element.fields.is_empty() {
+            return Err(Error::TypeMismatch {
+                target: element.name.clone(),
+                expected: "an array of structs, classes or unions",
+                got: "a different element type",
+            });
+        }
+        let target = element
+            .fields
+            .iter()
+            .find(|f| f.name == field)
+            .ok_or_else(|| Error::NotFound {
+                kind: "field",
+                name: format!(
+                    "{field} (known: {})",
+                    element
+                        .fields
+                        .iter()
+                        .map(|f| f.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            })?
+            .clone();
+        if target.bits.is_some() {
+            return Err(Error::TypeMismatch {
+                target: format!("{}[{index}].{field}", st.name),
+                expected: "a byte-aligned field (bitfields in array elements aren't supported)",
+                got: "a bitfield",
+            });
+        }
+        let base = self.static_offset(&st)? + (index * element.size) as u64;
+        let old = Value::decode(
+            self.slice(base + target.offset as u64, target.ty.size as u64)?,
+            &target.ty,
+            self.endian(),
+        )?;
+        let bytes = value.encode(&target.ty, self.endian())?;
+        self.push_patch(
+            base + target.offset as u64,
+            Some(st.address + (index * element.size) as u64 + target.offset as u64),
+            bytes,
+            format!("static {}[{index}].{field}: {old} -> {value}", st.name),
+        )?;
+        Ok(self)
+    }
+
+    /// `st`'s `Vec<T>` layout, failing if it wasn't recognised as one — see
+    /// [`crate::value::ScalarType::vec`]'s own docs for exactly what that
+    /// excludes (an unrecognised internal layout, or a non-scalar element).
+    fn vec_layout<'s>(&self, st: &'s DwStatic) -> Result<&'s crate::value::VecLayout> {
+        st.ty.vec.as_deref().ok_or_else(|| Error::TypeMismatch {
+            target: st.ty.name.clone(),
+            expected: "a Vec<T> whose internal layout is recognised and whose element is a scalar",
+            got: "a different type",
+        })
+    }
+
+    /// Decodes `bytes` (a run of `element.size`-byte chunks, back to back)
+    /// as one `Value` per element — shared by `vec_static` and
+    /// `vec_static_live`, which differ only in where `bytes` comes from.
+    fn decode_vec_elements(&self, bytes: &[u8], element: &ScalarType) -> Result<Vec<Value>> {
+        bytes
+            .chunks_exact(element.size)
+            .map(|chunk| Value::decode(chunk, element, self.endian()))
+            .collect()
+    }
+
+    /// Reads a `width`-byte (4 on a 32-bit target, 8 on 64-bit) unsigned
+    /// integer out of the front of `bytes`, respecting this executable's
+    /// endianness — used for a `Vec`'s own `len` and heap-data pointer,
+    /// which are read as plain addresses/counts, not through `Value::decode`
+    /// (neither is really a "value" of the `Vec`'s own scalar type).
+    fn read_width(&self, bytes: &[u8], width: usize) -> u64 {
+        let mut buf = [0u8; 8];
+        match self.endian() {
+            Endian::Little => {
+                buf[..width].copy_from_slice(&bytes[..width]);
+                u64::from_le_bytes(buf)
+            }
+            Endian::Big => {
+                buf[8 - width..].copy_from_slice(&bytes[..width]);
+                u64::from_be_bytes(buf)
+            }
+        }
+    }
+
+    /// Every element of a Rust `Vec<T>` `static`, read straight from the
+    /// compiled file — not from a running process. Since a `Vec` can only
+    /// be populated at runtime (there's no stable `const` way to push into
+    /// one), this is almost always empty (`len == 0`) for any `static`
+    /// found this way: a correct answer, just rarely an interesting one.
+    /// Use [`Self::vec_static_live`] to read one actually populated during
+    /// a run.
+    pub fn vec_static(&self, name: &str) -> Result<Vec<Value>> {
+        let st = self.find_static(name)?.clone();
+        let layout = self.vec_layout(&st)?.clone();
+        let header = self.static_bytes(name)?;
+        let len = self.read_width(&header[layout.len_offset..], layout.width) as usize;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let ptr = self.read_width(&header[layout.ptr_offset..], layout.width);
+        let bytes = self
+            .read_bytes(ptr, len * layout.element.size)
+            .map_err(|_| Error::NotInFile {
+                address: ptr,
+                reason: format!(
+                    "`{}`'s heap data only exists once the process has actually run (it's \
+                     allocated, not part of the compiled file); use `vec_static_live` to read \
+                     it from a running process instead",
+                    st.name
+                ),
+            })?;
+        self.decode_vec_elements(bytes, &layout.element)
+    }
+
+    /// Every element of a Rust `Vec<T>` `static`, read from the live memory
+    /// of process `pid` — which must be running this same executable — the
+    /// only way to see one actually populated at runtime, since a `Vec`'s
+    /// contents live on the heap, never in the compiled file itself.
+    pub fn vec_static_live(&self, pid: u32, name: &str) -> Result<Vec<Value>> {
+        let st = self.find_static(name)?.clone();
+        let layout = self.vec_layout(&st)?.clone();
+        let header = live::read_static(&self.image, pid, st.address, st.ty.size)?;
+        let len = self.read_width(&header[layout.len_offset..], layout.width) as usize;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let ptr = self.read_width(&header[layout.ptr_offset..], layout.width);
+        let bytes = live::read_absolute(pid, ptr, len * layout.element.size)?;
+        self.decode_vec_elements(&bytes, &layout.element)
+    }
+
+    /// Every field of a struct, class or union `static`, in declaration
+    /// order — scalar fields only (`bool`, an integer, a float or `char`;
+    /// not a nested struct, array or enum). Use `set_struct_field` to
+    /// rewrite one of them.
+    pub fn struct_static(&self, name: &str) -> Result<Vec<(String, Value)>> {
+        let st = self.find_static(name)?.clone();
+        if st.ty.fields.is_empty() {
+            return Err(Error::TypeMismatch {
+                target: st.ty.name.clone(),
+                expected: "a struct, class or union",
+                got: "a different type",
+            });
+        }
+        let base = self.static_offset(&st)?;
+        // A non-scalar field (a nested struct, array or enum) is skipped
+        // rather than guessed at: `Value` only ever represents one scalar,
+        // and `set_struct_field` already refuses to write such a field (see
+        // `struct_field`), so there is nothing useful to decode it into. A
+        // bitfield is skipped the same way: its bits sit inside a storage
+        // unit it shares with its siblings, so decoding `field.ty`'s full
+        // width at `field.offset` would read those too. Use
+        // `struct_bitfield`/`set_struct_bitfield` for it instead.
+        st.ty
+            .fields
+            .iter()
+            .filter(|field| field.ty.class != Class::Other && field.bits.is_none())
+            .map(|field| {
+                let bytes = self.slice(base + field.offset as u64, field.ty.size as u64)?;
+                let value = Value::decode(bytes, &field.ty, self.endian())?;
+                Ok((field.name.clone(), value))
+            })
+            .collect()
+    }
+
+    /// Queues a new value for one field of a struct, class or union `static`,
+    /// by name — same width and category as that field's own declared type,
+    /// checked the same way `set_static` checks a plain scalar.
+    pub fn set_struct_field(
+        &mut self,
+        name: &str,
+        field: &str,
+        value: impl Into<Value>,
+    ) -> Result<&mut Self> {
+        let value = value.into();
+        let st = self.find_static(name)?.clone();
+        let target = self.struct_field(&st, field)?.clone();
+        if target.bits.is_some() {
+            return Err(Error::TypeMismatch {
+                target: format!("{}.{field}", st.name),
+                expected: "a byte-aligned field (use set_struct_bitfield for a bitfield)",
+                got: "a bitfield",
+            });
+        }
+        let base = self.static_offset(&st)?;
+        let old = Value::decode(
+            self.slice(base + target.offset as u64, target.ty.size as u64)?,
+            &target.ty,
+            self.endian(),
+        )?;
+        let bytes = value.encode(&target.ty, self.endian())?;
+        self.push_patch(
+            base + target.offset as u64,
+            Some(st.address + target.offset as u64),
+            bytes,
+            format!("static {}.{field}: {old} -> {value}", st.name),
+        )?;
+        Ok(self)
+    }
+
+    /// `st`'s field named `field`, failing if `st` isn't a struct/class/union
+    /// or has no field of that name.
+    fn struct_field<'s>(
+        &self,
+        st: &'s DwStatic,
+        field: &str,
+    ) -> Result<&'s crate::value::StructField> {
+        if st.ty.fields.is_empty() {
+            return Err(Error::TypeMismatch {
+                target: st.ty.name.clone(),
+                expected: "a struct, class or union",
+                got: "a different type",
+            });
+        }
+        st.ty
+            .fields
+            .iter()
+            .find(|f| f.name == field)
+            .ok_or_else(|| Error::NotFound {
+                kind: "field",
+                name: format!(
+                    "{field} (known: {})",
+                    st.ty
+                        .fields
+                        .iter()
+                        .map(|f| f.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            })
+    }
+
+    /// Reads a bitfield member of a struct/class/union `static` (`int x : 3;`),
+    /// sign-extended to `i128` if its underlying type is signed, otherwise
+    /// returned as the plain unsigned bit pattern.
+    pub fn struct_bitfield(&self, name: &str, field: &str) -> Result<i128> {
+        let st = self.find_static(name)?.clone();
+        let (target, bits) = self.bitfield(&st, field)?;
+        let base = self.static_offset(&st)?;
+        let span = bitfield_span(bits);
+        let bytes = self.slice(base + span.byte_offset as u64, span.len as u64)?;
+        let raw = extract_bits(
+            bytes,
+            bits.bit_offset - span.byte_offset as u32 * 8,
+            bits.bit_size,
+        );
+        Ok(if target.ty.class == Class::Signed {
+            sign_extend(raw, bits.bit_size)
+        } else {
+            raw as i128
+        })
+    }
+
+    /// Queues a new value for a bitfield member of a struct/class/union
+    /// `static`, after checking it fits in the field's own bit width (signed
+    /// or unsigned, matching the underlying type, same as `set_enum`'s
+    /// discriminant check). Read-modify-write: every other bit sharing the
+    /// same storage, including sibling bitfields, is left exactly as it was.
+    pub fn set_struct_bitfield(
+        &mut self,
+        name: &str,
+        field: &str,
+        value: i128,
+    ) -> Result<&mut Self> {
+        let st = self.find_static(name)?.clone();
+        let (target, bits) = self.bitfield(&st, field)?;
+        let signed = target.ty.class == Class::Signed;
+        let (lo, hi) = bit_range(bits.bit_size, signed);
+        if value < lo || value > hi {
+            return Err(Error::ValueOutOfRange {
+                value: value.to_string(),
+                target: format!(
+                    "{}.{field} ({} bits, {})",
+                    st.name,
+                    bits.bit_size,
+                    if signed { "signed" } else { "unsigned" }
+                ),
+            });
+        }
+        let base = self.static_offset(&st)?;
+        let span = bitfield_span(bits);
+        let address = base + span.byte_offset as u64;
+        let old_bytes = self.slice(address, span.len as u64)?.to_vec();
+        let old = self.struct_bitfield(name, field)?;
+        let mut new_bytes = old_bytes.clone();
+        write_bits(
+            &mut new_bytes,
+            bits.bit_offset - span.byte_offset as u32 * 8,
+            bits.bit_size,
+            value as u128,
+        );
+        self.push_patch(
+            address,
+            Some(st.address + span.byte_offset as u64),
+            new_bytes,
+            format!("static {}.{field}: {old} -> {value}", st.name),
+        )?;
+        Ok(self)
+    }
+
+    /// `st`'s field named `field`, together with its bit position, failing
+    /// if `st` has no such field or it isn't a bitfield.
+    fn bitfield<'s>(
+        &self,
+        st: &'s DwStatic,
+        field: &str,
+    ) -> Result<(&'s crate::value::StructField, crate::value::BitField)> {
+        let target = self.struct_field(st, field)?;
+        target
+            .bits
+            .map(|b| (target, b))
+            .ok_or_else(|| Error::TypeMismatch {
+                target: format!("{}.{field}", st.name),
+                expected: "a bitfield (use set_struct_field for a byte-aligned field)",
+                got: "a byte-aligned field",
+            })
+    }
+
+    /// The currently active variant's own name of a data-carrying Rust enum
+    /// `static` (`enum Msg { Quit, Move { x: i32, y: i32 }, Write(i32) }`) —
+    /// which of its variants is the one actually stored right now.
+    pub fn enum_variant_name(&self, name: &str) -> Result<String> {
+        let st = self.find_static(name)?.clone();
+        Ok(self.active_variant(&st)?.0.name.clone())
+    }
+
+    /// Every scalar field of the currently active variant of a
+    /// data-carrying enum `static`, alongside that variant's own name — a
+    /// fieldless variant (`Quit` above) simply comes back with an empty
+    /// field list. Like `struct_static`, a field that is itself a nested
+    /// struct/array/enum is left out rather than guessed at.
+    pub fn enum_data_static(&self, name: &str) -> Result<(String, Vec<(String, Value)>)> {
+        let st = self.find_static(name)?.clone();
+        let (variant, base) = self.active_variant(&st)?;
+        let fields = variant
+            .fields
+            .iter()
+            .filter(|field| field.ty.class != Class::Other && field.bits.is_none())
+            .map(|field| {
+                let bytes = self.slice(base + field.offset as u64, field.ty.size as u64)?;
+                let value = Value::decode(bytes, &field.ty, self.endian())?;
+                Ok((field.name.clone(), value))
+            })
+            .collect::<Result<_>>()?;
+        Ok((variant.name.clone(), fields))
+    }
+
+    /// Queues a new value for one field of the currently active variant of
+    /// a data-carrying enum `static`, by name. Only ever rewrites a field
+    /// of whichever variant is already stored — there's no way to switch
+    /// which variant is active this way, since that would also mean the
+    /// other fields need a value and the discriminant needs rewriting too;
+    /// `set_static_bytes` is the tool for replacing a whole enum value,
+    /// variant and all.
+    pub fn set_enum_variant_field(
+        &mut self,
+        name: &str,
+        field: &str,
+        value: impl Into<Value>,
+    ) -> Result<&mut Self> {
+        let value = value.into();
+        let st = self.find_static(name)?.clone();
+        let (variant, base) = self.active_variant(&st)?;
+        let variant_name = variant.name.clone();
+        let target = variant
+            .fields
+            .iter()
+            .find(|f| f.name == field)
+            .cloned()
+            .ok_or_else(|| Error::NotFound {
+                kind: "field",
+                name: format!(
+                    "{field} (known: {})",
+                    variant
+                        .fields
+                        .iter()
+                        .map(|f| f.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            })?;
+        if target.bits.is_some() {
+            return Err(Error::TypeMismatch {
+                target: format!("{}::{variant_name}.{field}", st.name),
+                expected: "a byte-aligned field",
+                got: "a bitfield",
+            });
+        }
+        let address = base + target.offset as u64;
+        let old = Value::decode(
+            self.slice(address, target.ty.size as u64)?,
+            &target.ty,
+            self.endian(),
+        )?;
+        let bytes = value.encode(&target.ty, self.endian())?;
+        self.push_patch(
+            address,
+            Some(st.address + target.offset as u64),
+            bytes,
+            format!(
+                "static {}::{variant_name}.{field}: {old} -> {value}",
+                st.name
+            ),
+        )?;
+        Ok(self)
+    }
+
+    /// The currently active variant of a data-carrying enum `static`,
+    /// together with the enum's own base address (every field offset
+    /// inside the variant is already relative to it, same as a plain
+    /// struct's). Fails if `st` isn't a data-carrying enum, or its current
+    /// discriminant doesn't match any known variant (shouldn't happen with
+    /// a well-formed binary, but a corrupted one or a bug elsewhere could
+    /// produce it).
+    fn active_variant<'s>(&self, st: &'s DwStatic) -> Result<(&'s crate::value::DataVariant, u64)> {
+        let data_enum = st
+            .ty
+            .data_enum
+            .as_deref()
+            .ok_or_else(|| Error::TypeMismatch {
+                target: st.ty.name.clone(),
+                expected: "a data-carrying enum",
+                got: "a different type",
+            })?;
+        let base = self.static_offset(st)?;
+        let current = self.read_discriminant(
+            base + data_enum.discriminant_offset as u64,
+            data_enum.discriminant.size,
+        )?;
+        let variant = data_enum
+            .variants
+            .iter()
+            .find(|v| v.discr_value == current)
+            .ok_or_else(|| {
+                Error::Parse(format!(
+                    "`{}` holds discriminant {current}, which isn't any of its known variants ({})",
+                    st.name,
+                    data_enum
+                        .variants
+                        .iter()
+                        .map(|v| v.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            })?;
+        Ok((variant, base))
     }
 
     /// Looks up a local variable of a function and returns an editor for it.
@@ -1507,6 +2081,68 @@ fn signed_of(size: usize) -> ScalarType {
         class: Class::Signed,
         size,
         variants: Vec::new(),
+        element: None,
+        fields: Vec::new(),
+        data_enum: None,
+        vec: None,
+    }
+}
+
+/// The byte range of the file/memory a bitfield's bits fall in: the first
+/// byte that holds any of them, through the last.
+struct ByteSpan {
+    byte_offset: usize,
+    len: usize,
+}
+
+fn bitfield_span(bits: crate::value::BitField) -> ByteSpan {
+    let first_bit = bits.bit_offset as usize;
+    let last_bit = first_bit + bits.bit_size as usize - 1;
+    let byte_offset = first_bit / 8;
+    ByteSpan {
+        byte_offset,
+        len: last_bit / 8 - byte_offset + 1,
+    }
+}
+
+/// Reads `bit_size` bits starting at `local_bit_offset` (measured from the
+/// start of `bytes`, bit 0 = least-significant bit of `bytes[0]`) as an
+/// unsigned value.
+fn extract_bits(bytes: &[u8], local_bit_offset: u32, bit_size: u32) -> u128 {
+    let mut value: u128 = 0;
+    for i in 0..bit_size {
+        let total = local_bit_offset + i;
+        let byte = bytes[(total / 8) as usize];
+        let bit = (byte >> (total % 8)) & 1;
+        value |= u128::from(bit) << i;
+    }
+    value
+}
+
+/// The inverse of `extract_bits`: clears then sets `bit_size` bits starting
+/// at `local_bit_offset` within `bytes`, leaving every other bit untouched.
+fn write_bits(bytes: &mut [u8], local_bit_offset: u32, bit_size: u32, value: u128) {
+    for i in 0..bit_size {
+        let total = local_bit_offset + i;
+        let (byte_idx, bit_idx) = ((total / 8) as usize, total % 8);
+        let bit = ((value >> i) & 1) as u8;
+        bytes[byte_idx] = (bytes[byte_idx] & !(1 << bit_idx)) | (bit << bit_idx);
+    }
+}
+
+/// Sign-extends an unsigned `bit_size`-wide value read out of a signed
+/// bitfield to a full `i128`.
+fn sign_extend(raw: u128, bit_size: u32) -> i128 {
+    let shift = 128 - bit_size;
+    ((raw as i128) << shift) >> shift
+}
+
+/// The inclusive range of values that fit in a `bit_size`-wide bitfield.
+fn bit_range(bit_size: u32, signed: bool) -> (i128, i128) {
+    if signed {
+        (-(1i128 << (bit_size - 1)), (1i128 << (bit_size - 1)) - 1)
+    } else {
+        (0, (1i128 << bit_size) - 1)
     }
 }
 

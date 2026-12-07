@@ -125,6 +125,13 @@ later read of it undefined behaviour.
 | `exe.set_static_bytes("NAME", b"...")` | new contents of a `static` of any type (arrays, structs) |
 | `exe.string_static("NAME")` / `exe.set_string("NAME", "...")` | current value / new value of a `&str` or `char *` `static`, by name — same or shorter only (see below) |
 | `exe.enum_static("NAME")` / `exe.set_enum("NAME", "Variant")` | current variant / new variant of a fieldless (C-like) `static` enum, by name |
+| `exe.array_static("NAME")` / `exe.set_array_element("NAME", i, Value::i32(5))` | every element of a fixed-size `static` array (`[T; N]`, including a C/C++ multi-dimensional array, flattened row-major) / new value of just one, by index |
+| `exe.struct_static("NAME")` / `exe.set_struct_field("NAME", "field", Value::i32(5))` | every field of a `static` struct, class or union / new value of just one, by name |
+| `exe.array_element_fields("NAME", i)` / `exe.set_array_element_field("NAME", i, "field", Value::i32(5))` | every scalar field of one element of a fixed-size array of structs / new value of just one field of just one element, by index and name |
+| `exe.struct_bitfield("NAME", "field")` / `exe.set_struct_bitfield("NAME", "field", 17)` | a bitfield member's current value (sign-extended if signed) / new value, leaving its siblings untouched (C/C++ only) |
+| `exe.enum_variant_name("NAME")` / `exe.enum_data_static("NAME")` | which variant of a data-carrying Rust enum is active / that, plus its scalar fields |
+| `exe.set_enum_variant_field("NAME", "field", Value::i32(5))` | new value of one field of the currently active variant, by name |
+| `exe.vec_static("NAME")` / `exe.vec_static_live(pid, "NAME")` | every element of a Rust `Vec<T>` `static`, as a plain `Vec<Value>` — from the compiled file (almost always empty) / from a running process' live heap (Rust only) |
 | `exe.local("fn", "var")?.set(Value::u8(2))` | initial value of a local variable |
 | `exe.local("fn", "var")?.cascade().set(..)` | same, and also flips comparisons that no longer match the new signedness (see below) |
 | `exe.local("fn", "var")?.assign_at(addr, Value::i32(7))` | new assignment inserted in freed space; only for `mut` variables (see below) |
@@ -162,6 +169,80 @@ one of the type's own variants, by name:
 ```rust
 exe.set_enum("COLOR", "Blue")?;   // static COLOR: Color = Color::Green;
 exe.commit()?;
+```
+
+`array_static`/`set_array_element` are `set_static_bytes` with the element
+type (and bounds) known instead of left to you: `set_static_bytes` needs the
+exact right number of raw bytes for the *whole* array handed over by hand,
+while `set_array_element` only takes one element's value and its index —
+checked against the array's real element count, and encoded the same way
+`set_static` would encode that one element on its own.
+
+```rust
+exe.array_static("SCORES")?;                          // -> every element, as Values
+exe.set_array_element("SCORES", 2, Value::i32(999))?; // static SCORES: [i32; 4] = [..];
+exe.commit()?;
+```
+
+`struct_static`/`set_struct_field` do the same for a struct, class or union
+`static`: `set_static_bytes` would need the exact right number of raw bytes
+for the *whole* struct, laid out by hand (padding included); `set_struct_field`
+takes one field's value by name, checked against that field's own declared
+type instead of the struct's raw byte layout.
+
+```rust
+exe.struct_static("ORIGIN")?;                          // -> every field, as (name, Value)
+exe.set_struct_field("ORIGIN", "y", Value::i32(99))?;  // static ORIGIN: Point = Point { x: 3, y: 4 };
+exe.commit()?;
+```
+
+`array_element_fields`/`set_array_element_field` combine the two: one
+element of a fixed-size array of structs, by index, with the same
+field-by-name checks as `struct_static`/`set_struct_field`.
+
+```rust
+exe.array_element_fields("GRID", 1)?;                          // -> GRID[1]'s fields, as (name, Value)
+exe.set_array_element_field("GRID", 1, "y", Value::i32(400))?; // static GRID: [Point; 3] = [..];
+exe.commit()?;
+```
+
+A C/C++ bitfield member (`unsigned int b : 5;`) isn't byte-aligned, so it
+isn't one of `struct_static`'s fields at all — `struct_bitfield`/
+`set_struct_bitfield` read or write it directly by name instead, as a plain
+integer, leaving every other bit of the byte(s) it shares with its siblings
+exactly as it was.
+
+```rust
+exe.struct_bitfield("F", "b")?;             // struct Flags { unsigned a:3, b:5, c:1; } F;
+exe.set_struct_bitfield("F", "b", 17)?;     // a and c are left untouched
+exe.commit()?;
+```
+
+A Rust enum that carries data in at least one variant
+(`enum Msg { Quit, Move { x: i32, y: i32 }, Write(i32) }`) is really a
+tagged union: which variant is active is itself part of the value, so
+`enum_variant_name`/`enum_data_static` read that alongside the active
+variant's own fields, and `set_enum_variant_field` writes one of those
+fields in place — it only ever rewrites a field of whichever variant is
+already active, never switches which one that is.
+
+```rust
+exe.enum_variant_name("MSG")?;                 // -> "Write", say
+exe.enum_data_static("MSG")?;                  // -> ("Write", [("__0", Value::i32(42))])
+exe.set_enum_variant_field("MSG", "__0", 99)?; // static MSG: Msg = Msg::Write(42);
+exe.commit()?;
+```
+
+A `Vec<T>`'s own elements live on the heap, allocated at runtime — nothing
+a compiled file can hold a snapshot of. `vec_static` still reads the
+`static` itself (almost always an empty `Vec`, since there's no stable
+`const` way to populate one at compile time); `vec_static_live` reads the
+same `Vec` from a running process instead, following its real, live heap
+pointer, which is where this is actually useful.
+
+```rust
+exe.vec_static("LOG")?;                // -> [] (almost always, read from the file)
+exe.vec_static_live(pid, "LOG")?;      // -> [Value::i32(10), Value::i32(20), Value::i32(30)]
 ```
 
 ### 4. Validate
@@ -486,8 +567,58 @@ has honest limits:
   it's reported as an unresolvable address rather than guessed.
 - **`set_enum`/`enum_static`** only handle a *fieldless* enum (no variant
   carries data) — the only shape that's just an integer discriminant under
-  the hood, which is what DWARF actually exposes a name/value list for. A
-  data-carrying Rust enum isn't readable or writable at all yet.
+  the hood, which is what DWARF actually exposes a name/value list for. See
+  `enum_variant_name`/`enum_data_static`/`set_enum_variant_field` below for a
+  data-carrying Rust enum.
+- **`array_static`/`set_array_element`** handle a fixed-size array of a
+  scalar element (`bool`, an integer, a float or `char`), including a
+  C/C++ multi-dimensional array (flattened row-major: `grid[r][c]` is flat
+  index `r * cols + c`) and Rust's nested array-of-arrays — but not a
+  `Vec`/slice (not fixed-size data to begin with). An array of structs is
+  `array_element_fields`/`set_array_element_field` instead (below); use
+  `set_static_bytes` for anything else.
+- **`struct_static`/`set_struct_field`** (and
+  `array_element_fields`/`set_array_element_field`, for one element of an
+  array of structs) only handle a field that is itself a scalar (`bool`, an
+  integer, a float or `char`) — reading skips a field that is itself a
+  nested struct/array/enum (rather than guessing at it), and the matching
+  write refuses one. A bitfield is skipped the same way (use
+  `struct_bitfield`/`set_struct_bitfield` for it, and `set_struct_field`
+  for a byte-aligned field, never the other API for the other kind). Use
+  `set_static_bytes` for everything else.
+- **`struct_bitfield`/`set_struct_bitfield`** need DWARF5's
+  `DW_AT_data_bit_offset`; an older compiler using the storage-unit-relative
+  `DW_AT_bit_offset` instead reports the member as not found rather than
+  risk an endianness-dependent guess. There's no Rust equivalent — Rust has
+  no bitfield syntax of its own.
+- **`enum_variant_name`/`enum_data_static`/`set_enum_variant_field`** only
+  handle a Rust enum's scalar fields the same way `struct_static` does (a
+  nested struct/array/enum field, or a bitfield, is left out). There's no
+  way to switch which variant is active through this API — doing that
+  safely would also mean giving every field of the new variant a value and
+  rewriting the hidden discriminant, all at once; `set_static_bytes` is the
+  tool for replacing a whole enum value, variant and all. No C/C++
+  equivalent — a tagged union like this is a hand-written pattern there,
+  not a single language construct `dwarf.rs` could recognise uniformly.
+- **Niche-optimized Rust enums** (`Option<&T>`, `Option<bool>`,
+  `Option<NonZeroU32>`, and similar types that reuse an otherwise-invalid
+  bit pattern of their own payload instead of storing a separate
+  discriminant) are refused by `enum_variant_name`/`enum_data_static`/
+  `set_enum_variant_field` (`Error::TypeMismatch`) rather than decoded: this
+  needs recognising a different DWARF shape than an explicit-discriminant
+  enum uses, which isn't supported yet, and guessing at it risks reporting
+  the wrong variant with full confidence rather than erroring honestly.
+- **`vec_static`/`vec_static_live`** only handle a `Vec<T>` whose element
+  `T` is itself a scalar (a `Vec<Point>` isn't supported yet — same scope
+  `array_static` started with), and only once its internal layout (not a
+  stable ABI) is recognised by walking its real field names as read from
+  DWARF; an unrecognised layout is refused rather than misread.
+  `vec_static` reads straight from the compiled file, where a `Vec` is
+  almost always empty (there's no stable `const` way to populate one at
+  compile time); `vec_static_live(pid, ...)` reads the same `Vec`'s real,
+  currently-allocated contents from a running process instead. Rust only —
+  there's no dynamic-array type built into C/C++ to recognise uniformly
+  the way `Vec<T>` can be.
 
 Use it on programs you own or are allowed to modify.
 

@@ -54,6 +54,122 @@ pub struct ScalarType {
     /// for anything else. Read and written through `Executable::enum_static`
     /// and `Executable::set_enum`.
     pub variants: Vec<EnumVariant>,
+    /// For a fixed-size array (`[T; N]`), the element's own type — `None`
+    /// for anything else. Its count isn't stored separately: it's always
+    /// `size / element.size`. Read and written element-by-element through
+    /// `Executable::array_static` and `Executable::set_array_element`.
+    pub element: Option<Box<ScalarType>>,
+    /// For a struct, class or union, every named field it has, in
+    /// declaration order. Empty for anything else. Read and written
+    /// field-by-field through `Executable::struct_static` and
+    /// `Executable::set_struct_field`.
+    pub fields: Vec<StructField>,
+    /// `Some` when this is a Rust enum that carries data in at least one
+    /// variant (`enum Msg { Quit, Move { x: i32, y: i32 }, Write(i32) }`),
+    /// as opposed to a fieldless one (`variants` above). `fields` is always
+    /// empty in that case — a data-carrying enum's layout varies by
+    /// variant, so it has no fixed field list of its own. Read and written
+    /// through `Executable::enum_variant_name`, `Executable::enum_data_static`
+    /// and `Executable::set_enum_variant_field`.
+    pub data_enum: Option<Box<DataEnum>>,
+    /// `Some` when this is a Rust `Vec<T>` whose internal layout (`buf` /
+    /// `len`, themselves nested through `RawVec`/`RawVecInner`/`Unique`/
+    /// `NonNull`) was recognised well enough to locate its length and its
+    /// heap-data pointer, and whose element `T` is itself a scalar. `None`
+    /// either for anything that isn't a `Vec`, or for a `Vec` whose layout
+    /// (not a stable ABI — this is read from real field names and nesting,
+    /// not assumed) didn't match what was recognised, or whose element
+    /// isn't a scalar. Read through `Executable::vec_static` and
+    /// `Executable::vec_static_live`.
+    pub vec: Option<Box<VecLayout>>,
+}
+
+/// Where inside a Rust `Vec<T>` its length and heap-data pointer actually
+/// live, as found by walking its real (not stable, but read from DWARF
+/// rather than assumed) internal field nesting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VecLayout {
+    /// Byte offset of the `usize` length field from the start of the `Vec`.
+    pub len_offset: usize,
+    /// Byte offset of the heap-data pointer field from the start of the
+    /// `Vec` (a plain `usize`-sized address once read, not followed yet).
+    pub ptr_offset: usize,
+    /// Byte width of both `len_offset` and `ptr_offset`'s fields — `usize`
+    /// and a pointer are always the same width on a given target (4 bytes
+    /// on 32-bit, 8 on 64-bit).
+    pub width: usize,
+    /// The element type `T`'s own `ScalarType` (`Vec<T>`'s template
+    /// parameter), used to decode each element once the pointer is
+    /// followed.
+    pub element: Box<ScalarType>,
+}
+
+/// A Rust enum that carries data, as found in DWARF (`DW_TAG_variant_part`
+/// inside the enum's own `DW_TAG_structure_type`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataEnum {
+    /// The hidden discriminant field's own type (used only to tell its
+    /// signedness) and byte offset within the enum.
+    pub discriminant: Box<ScalarType>,
+    /// Byte offset of the discriminant from the start of the enum.
+    pub discriminant_offset: usize,
+    /// Every variant, in declaration order.
+    pub variants: Vec<DataVariant>,
+}
+
+/// One variant of a data-carrying enum (`DW_TAG_variant`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataVariant {
+    /// The variant's own name.
+    pub name: String,
+    /// Its discriminant value, matching `DataEnum::discriminant`'s width
+    /// and signedness.
+    pub discr_value: i128,
+    /// The variant's own payload fields, same shape as a plain struct's —
+    /// a tuple variant's fields are named `__0`, `__1`, ... (rustc's own
+    /// naming), a fieldless variant simply has none. Offsets are already
+    /// relative to the enum's own start, not this payload's.
+    pub fields: Vec<StructField>,
+}
+
+/// One named field of a struct, class or union, as found in DWARF
+/// (`DW_TAG_member`): its name, byte offset from the start of the
+/// containing value, and its own type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructField {
+    /// The field's own name.
+    pub name: String,
+    /// Offset in bytes from the start of the struct (`DW_AT_data_member_location`).
+    /// For a bitfield (`bits` is `Some`), this is just `bits.bit_offset / 8`
+    /// rounded down — the byte containing its first bit, not necessarily
+    /// where a whole `Self::ty`-sized value starts.
+    pub offset: usize,
+    /// The field's own type. For a bitfield this is the declared type of
+    /// the underlying storage (`unsigned int`, say) — its `size` spans more
+    /// than just this field, so it's only used to tell signed from unsigned.
+    pub ty: Box<ScalarType>,
+    /// `Some` when this is a bitfield (`int x : 3;`): its position and
+    /// width, straight from DWARF5's `DW_AT_data_bit_offset`/`DW_AT_bit_size`
+    /// (bit 0 is the least-significant bit of the struct's first byte, bit 8
+    /// the least-significant bit of its second, and so on — a purely
+    /// positional convention, the same on big- and little-endian targets).
+    /// `None` for an ordinary, byte-aligned field. A bitfield is skipped by
+    /// `struct_static`/`set_struct_field` (its bits don't line up with a
+    /// whole `Value`) and read or written instead through
+    /// `Executable::struct_bitfield`/`set_struct_bitfield`.
+    pub bits: Option<BitField>,
+}
+
+/// A bitfield member's position, in bits, as DWARF5 gives it directly
+/// (`DW_AT_data_bit_offset`, `DW_AT_bit_size`) — no reconstruction from the
+/// older, storage-unit-relative `DW_AT_bit_offset` attribute, which is
+/// ambiguous without knowing the target's bit-numbering convention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitField {
+    /// Offset in bits from the start of the containing struct.
+    pub bit_offset: u32,
+    /// Width in bits.
+    pub bit_size: u32,
 }
 
 /// One named value of a fieldless enum, as found in DWARF
@@ -230,6 +346,10 @@ impl Value {
             class: self.class(),
             size: self.size(),
             variants: Vec::new(),
+            element: None,
+            fields: Vec::new(),
+            data_enum: None,
+            vec: None,
         }
     }
 
@@ -358,6 +478,10 @@ mod tests {
             class,
             size,
             variants: Vec::new(),
+            element: None,
+            fields: Vec::new(),
+            data_enum: None,
+            vec: None,
         }
     }
 

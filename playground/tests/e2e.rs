@@ -14,6 +14,7 @@ use ruwrite::{Error, Executable, Mutability, ProtectionMode, ProtectionTarget, V
 const TARGET: &str = env!("CARGO_BIN_EXE_target_demo");
 const HOT: &str = env!("CARGO_BIN_EXE_hot_demo");
 const LOCKED: &str = env!("CARGO_BIN_EXE_locked_demo");
+const SELF_PATCH: &str = env!("CARGO_BIN_EXE_self_patch_demo");
 
 /// Copie privée d'un exécutable, supprimée en fin de test.
 struct Copy {
@@ -652,6 +653,138 @@ fn reads_a_vec_populated_at_runtime_from_a_running_process() {
 
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_rewrites_its_own_memory_and_changes_its_own_behaviour() {
+    // `self_patch_demo` opens *itself* (`Executable::open_self`), rewrites
+    // one of its own `static`s, and commits that to its *own* running
+    // memory (`commit_self`) — no second, controlling process involved at
+    // all, unlike every other hot-patch test here.
+    let output = Command::new(SELF_PATCH).output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout, "before=cautious\nafter=aggressive\n");
+}
+
+#[test]
+fn get_path_reads_a_bare_static() {
+    let t = Copy::of(TARGET);
+    let exe = t.open();
+    assert_eq!(exe.get_path("LIMIT").unwrap(), Value::i32(10));
+}
+
+#[test]
+fn set_path_rewrites_a_bare_static() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    exe.set_path("LIMIT", 999).unwrap();
+    exe.commit().unwrap();
+    assert_eq!(t.run()["limit"], "999");
+}
+
+#[test]
+fn get_path_reads_a_struct_field() {
+    let t = Copy::of(TARGET);
+    let exe = t.open();
+    assert_eq!(exe.get_path("ORIGIN.x").unwrap(), Value::i32(3));
+    assert_eq!(exe.get_path("ORIGIN.y").unwrap(), Value::i32(4));
+}
+
+#[test]
+fn set_path_rewrites_a_struct_field() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    exe.set_path("ORIGIN.y", 99).unwrap();
+    exe.commit().unwrap();
+    assert_eq!(t.run()["origin"], "(3,99)");
+}
+
+#[test]
+fn get_path_reads_an_array_element() {
+    let t = Copy::of(TARGET);
+    let exe = t.open();
+    assert_eq!(exe.get_path("SCORES[2]").unwrap(), Value::i32(30));
+}
+
+#[test]
+fn set_path_rewrites_an_array_element() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    exe.set_path("SCORES[2]", 999).unwrap();
+    exe.commit().unwrap();
+    assert_eq!(t.run()["scores"], "10,20,999,40");
+}
+
+#[test]
+fn get_path_reads_a_field_of_an_array_of_structs_element() {
+    let t = Copy::of(TARGET);
+    let exe = t.open();
+    assert_eq!(exe.get_path("GRID[0].x").unwrap(), Value::i32(1));
+    assert_eq!(exe.get_path("GRID[2].y").unwrap(), Value::i32(6));
+}
+
+#[test]
+fn set_path_rewrites_a_field_of_an_array_of_structs_element() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    exe.set_path("GRID[1].y", 400).unwrap();
+    exe.commit().unwrap();
+    assert_eq!(t.run()["grid"], "(1,2),(3,400),(5,6)");
+}
+
+#[test]
+fn get_path_reads_a_field_of_the_active_data_enum_variant() {
+    let t = Copy::of(TARGET);
+    let exe = t.open();
+    assert_eq!(exe.get_path("MSG.__0").unwrap(), Value::i32(42));
+}
+
+#[test]
+fn set_path_rewrites_a_field_of_the_active_data_enum_variant() {
+    let t = Copy::of(TARGET);
+    let mut exe = t.open();
+    exe.set_path("MSG.__0", 99).unwrap();
+    exe.commit().unwrap();
+    assert_eq!(t.run()["msg"], "write 99");
+}
+
+#[test]
+fn get_path_refuses_an_unknown_field() {
+    let t = Copy::of(TARGET);
+    let exe = t.open();
+    assert!(matches!(
+        exe.get_path("ORIGIN.z"),
+        Err(Error::NotFound { .. })
+    ));
+}
+
+#[test]
+fn get_path_refuses_an_out_of_range_index() {
+    let t = Copy::of(TARGET);
+    let exe = t.open();
+    assert!(matches!(
+        exe.get_path("SCORES[4]"),
+        Err(Error::ValueOutOfRange { .. })
+    ));
+}
+
+#[test]
+fn get_path_refuses_a_path_deeper_than_it_supports() {
+    let t = Copy::of(TARGET);
+    let exe = t.open();
+    // `GRID[0].x.y` : trois segments après le nom, plus profond que ce que
+    // `get_path`/`set_path` acceptent (un champ OU un index, pas les deux
+    // suivis d'un troisième saut).
+    assert!(matches!(exe.get_path("GRID[0].x.y"), Err(Error::Parse(_))));
+}
+
+#[test]
+fn get_path_refuses_an_invalid_path_expression() {
+    let t = Copy::of(TARGET);
+    let exe = t.open();
+    assert!(matches!(exe.get_path("ORIGIN->x"), Err(Error::Parse(_))));
 }
 
 #[cfg(target_os = "linux")]

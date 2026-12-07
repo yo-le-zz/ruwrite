@@ -66,6 +66,7 @@ mod exe;
 mod live;
 mod mutability;
 mod patch;
+mod path;
 mod protect;
 mod recover;
 mod value;

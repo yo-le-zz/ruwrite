@@ -132,6 +132,7 @@ later read of it undefined behaviour.
 | `exe.enum_variant_name("NAME")` / `exe.enum_data_static("NAME")` | which variant of a data-carrying Rust enum is active / that, plus its scalar fields |
 | `exe.set_enum_variant_field("NAME", "field", Value::i32(5))` | new value of one field of the currently active variant, by name |
 | `exe.vec_static("NAME")` / `exe.vec_static_live(pid, "NAME")` | every element of a Rust `Vec<T>` `static`, as a plain `Vec<Value>` — from the compiled file (almost always empty) / from a running process' live heap (Rust only) |
+| `exe.get_path("NAME.field")` / `exe.set_path("NAME[i].field", Value::i32(5))` | same reads/writes as the rows above, but picked by a small path expression instead of calling a specific method — see below |
 | `exe.local("fn", "var")?.set(Value::u8(2))` | initial value of a local variable |
 | `exe.local("fn", "var")?.cascade().set(..)` | same, and also flips comparisons that no longer match the new signedness (see below) |
 | `exe.local("fn", "var")?.assign_at(addr, Value::i32(7))` | new assignment inserted in freed space; only for `mut` variables (see below) |
@@ -245,6 +246,33 @@ exe.vec_static("LOG")?;                // -> [] (almost always, read from the fi
 exe.vec_static_live(pid, "LOG")?;      // -> [Value::i32(10), Value::i32(20), Value::i32(30)]
 ```
 
+### Generic edits by path: `get_path` / `set_path`
+
+Every read/write above has its own method because each needs a different
+shape of DWARF information (a scalar, a struct's fields, an array's
+elements, ...). When the caller doesn't know ahead of time which shape a
+given `static` is — a config-driven list of `(path, value)` edits, a
+debugging REPL — `get_path`/`set_path` pick the right one at runtime from a
+small path expression instead:
+
+```rust
+exe.get_path("LIMIT")?;          // -> Value::i32(10)      (a bare static)
+exe.get_path("ORIGIN.x")?;       // -> Value::i32(3)        (a struct field)
+exe.get_path("SCORES[2]")?;      // -> Value::i32(30)       (an array element)
+exe.get_path("GRID[1].y")?;      // -> Value::i32(4)        (a field of an array-of-structs element)
+exe.get_path("MSG.__0")?;        // -> Value::i32(42)       (a field of the active data-enum variant)
+
+exe.set_path("GRID[1].y", 400)?;
+exe.commit()?;
+```
+
+This is deliberately **not** a general expression language: one field or
+one array index past the `static`'s own name is as deep as it goes — no
+`a.b.c` chains, no `a[0][1]` chained indices, no bitfields. Anything
+deeper is refused with a clear `Error::Parse`, rather than silently
+stopping short of what the path suggests or guessing. Use the specific
+methods above for anything beyond that one hop.
+
 ### 4. Validate
 
 | Call | Effect |
@@ -252,9 +280,32 @@ exe.vec_static_live(pid, "LOG")?;      // -> [Value::i32(10), Value::i32(20), Va
 | `exe.commit()` | rewrites the file (atomic, `.orig` backup, permissions kept) |
 | `exe.commit_to("copy")` | writes a patched copy, original untouched |
 | `exe.commit_hot(pid)` | patches the memory of a running process |
+| `exe.commit_self()` | patches the memory of **this** process — a program rewriting its own `static`s while it runs (Linux) |
 
 Hot and file commits combine: `commit_hot(pid)` then `commit()` makes the
 change permanent as well.
+
+### Self-modification: a program rewriting its own memory
+
+`Executable::open_self()` opens the currently running program's own binary
+(`/proc/self/exe`), and `commit_self()` is `commit_hot` aimed at the
+calling process's own pid. No external controller, no pid to pass in from
+outside — a process reading and writing its own memory needs no
+`PTRACE_ATTACH` step at all (the kernel's own access check trivially
+allows a process to act on itself), so this is the same hot-patch
+machinery used for `commit_hot(pid)`, just pointed inward:
+
+```rust
+let mut exe = Executable::open_self()?;
+exe.set_static("MODE", 2i32)?;
+exe.commit_self()?;
+// From here on, in this same process, `MODE` really is 2 — any code that
+// reads it afterwards (a function called later, say) sees the new value.
+```
+
+As with any hot patch, don't rewrite the code of the function currently on
+the call stack executing the patch — rewrite a `static` it reads, or a
+function it hasn't called yet.
 
 ### Mutability guard
 
@@ -619,6 +670,19 @@ has honest limits:
   currently-allocated contents from a running process instead. Rust only —
   there's no dynamic-array type built into C/C++ to recognise uniformly
   the way `Vec<T>` can be.
+- **`get_path`/`set_path`** go at most one field or one array index past the
+  `static`'s own name (`NAME`, `NAME.field`, `NAME[i]`, `NAME[i].field`); a
+  deeper path (`a.b.c`, `a[0][1]`), or a bitfield, is refused with
+  `Error::Parse` rather than silently stopped short of what it asked for.
+  They dispatch to the same specific methods documented above (by checking
+  whether the `static`'s type is a data-carrying enum or not), so the same
+  per-feature limitations apply (no niche-optimized enums, no non-scalar
+  struct fields, and so on).
+- **`open_self`/`commit_self`** (Linux only) let a process patch its own
+  running memory with no external controller; they're `commit_hot` aimed
+  at the calling process's own pid, so the same hot-patch caveats apply —
+  above all, never rewrite the code of the function currently executing the
+  patch.
 
 Use it on programs you own or are allowed to modify.
 

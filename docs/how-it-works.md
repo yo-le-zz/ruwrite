@@ -319,6 +319,60 @@ address — through a second, plain `/proc/<pid>/mem` read
 (`live::read_absolute`) to decode `len` elements of `T`, the same
 `Value::decode` every other scalar read uses.
 
+**A generic path expression** (`get_path`, `set_path`, `src/path.rs`).
+Everything above has its own method because each needs a different
+type-shape-aware read/write — a struct's fields, an array's elements, a
+data enum's active variant. `get_path`/`set_path` exist for callers who
+don't know, ahead of time, which of those shapes a given `static` is (a
+config file listing `(path, value)` edits, say), and dispatch to the right
+one at runtime instead of making the caller pick.
+
+`path::parse` recognises exactly four shapes — `NAME`, `NAME.field`,
+`NAME[index]`, `NAME[index].field` — and nothing more: no `a.b.c` chains,
+no chained indices, no wildcards. This isn't an arbitrary restriction, it's
+the actual shape of what the specific APIs it dispatches to can already do
+(`struct_static`/`array_static`/`array_element_fields`/`enum_data_static`
+and their `set_*` counterparts); going any deeper would mean a genuinely
+different, recursive read — the same combinatorial-blowup risk `depth`
+exists in `dwarf.rs` to prevent — so rather than silently stopping short of
+what a longer path suggests, or guessing, parsing simply refuses it
+(`Error::Parse`), naming the path so the caller sees exactly how deep it
+tried to go. Identifiers are kept to ASCII letters, digits and `_` on
+purpose too: a stray character (`->`, say, from a caller thinking in C) is
+caught here with a clear message, rather than silently folded into a name
+that then just fails to be found later with a less helpful error.
+
+`Executable::get_path`/`set_path` then dispatch on the parsed segments: zero
+segments goes straight to `static_value`/`set_static`; one `Field` segment
+checks whether the `static`'s type is a recognised data-carrying enum
+(`is_data_enum`, via `ScalarType::data_enum`) and calls either
+`enum_data_static`/`set_enum_variant_field` or
+`struct_static`/`set_struct_field` accordingly; one `Index` segment goes to
+`array_static`/`set_array_element`; an `Index` then a `Field` goes to
+`array_element_fields`/`set_array_element_field`. Anything else (more than
+two segments) is refused with the same `too_deep` message parsing itself
+would give for a longer path, kept in `exe.rs` instead of `path.rs` because
+only `exe.rs` knows which shapes it can actually serve.
+
+**Self-modification** (`Executable::open_self`, `commit_self`). A process
+reading and writing its own memory through `/proc/self/mem` needs no
+`PTRACE_ATTACH` step at all — the kernel's `ptrace_may_access()` check
+trivially passes for self-access — which means the hot-patch machinery
+already built for an external controller patching some *other* running
+process (`commit_hot(pid)`, described below) works completely unmodified
+the moment `pid` happens to be the calling process's own
+(`std::process::id()`). No new low-level mechanism was needed: `open_self`
+is `Executable::load` pointed at `/proc/self/exe` (canonicalised to the
+real path on disk, since `Executable::load` needs to reopen the file by
+path, not by the already-open file descriptor `/proc/self/exe` merely
+links to), and `commit_self` is `commit_hot(std::process::id())`. A program
+can therefore inspect its own compiled `static`s, decide to change one, and
+have that change visible to its own later code — all inside one running
+process, no second process watching or driving it. The usual hot-patch
+caveat still applies, now pointed at the caller's own stack: don't rewrite
+the code of the function that's actually running the patch; rewrite a
+`static` it reads, or a function it hasn't called yet.
+
 **Cascade mode** (`LocalEditor::cascade`). Only engages when the value given
 to `set`/`set_all` has a different signedness (`Class::Signed` vs
 `Class::Unsigned`) than the variable's declared type. `x86.rs` then scans the

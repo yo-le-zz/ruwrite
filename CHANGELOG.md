@@ -1,5 +1,40 @@
 # Changelog
 
+## v0.7.0
+
+### Added
+- **`Executable::open_self` / `Executable::commit_self`: a program rewriting
+  its own memory while it's running**, to change its own behaviour — no
+  external controller, no `pid` passed in from outside. `open_self` opens
+  the calling process's own compiled binary (`/proc/self/exe`); `commit_self`
+  applies queued edits to the calling process's own live memory. Backed by
+  the same hot-patch machinery as `commit_hot(pid)` for an external process:
+  a process reading and writing its own memory through `/proc/self/mem`
+  needs no `PTRACE_ATTACH` step at all (the kernel's own access check
+  trivially allows a process to act on itself), so `commit_self` is simply
+  `commit_hot` aimed at the calling process's own pid. Linux only, like every
+  other hot-patch call. The usual hot-patch caveat still applies, now
+  pointed at the caller's own stack: never rewrite the code of the function
+  that's currently running the patch.
+- **`Executable::get_path` / `Executable::set_path`: automated, generic edits
+  by path, instead of calling a specific method for each kind of value.**
+  `NAME`, `NAME.field`, `NAME[index]`, `NAME[index].field` — a small,
+  deliberately bounded path expression (`src/path.rs`) that covers exactly
+  what the specific, type-shape-aware APIs already read or write (a scalar
+  `static`, one of its fields, one of its array elements, one field of one
+  element of an array of structs, or — detected automatically — one field
+  of the currently active variant of a data-carrying enum), so a config-
+  driven list of `(path, value)` edits, or a generic tool built on top of
+  `ruwrite`, can target any of them without the caller first working out
+  which specific method applies. This is deliberately **not** a general
+  expression language: no nested field access past the first (`a.b.c`), no
+  chained indices (`a[0][1]`), no bitfields, no wildcards — going any deeper
+  would need a genuinely different, open-ended recursive read, the same
+  combinatorial-blowup risk `dwarf.rs`'s `depth` guard exists to prevent, so
+  a path that asks for more is refused outright (`Error::Parse`, naming
+  exactly how deep it tried to go) rather than silently stopping short of
+  what it suggests or guessing.
+
 ## v0.6.0
 
 ### Added

@@ -15,6 +15,7 @@ use crate::edit::{FunctionEditor, LocalEditor};
 use crate::error::{Error, Result};
 use crate::live;
 use crate::patch::{checked_range, Patch, PatchSet};
+use crate::path::{self, Segment};
 use crate::protect::{self, Guard, Protection, ProtectionMode, ProtectionTarget, RawTarget, Rule};
 use crate::value::{Class, ScalarType, Value};
 
@@ -240,6 +241,33 @@ impl Executable {
     /// Opens any ELF, PE or Mach-O executable without checking that it is Rust.
     pub fn open_any(path: impl AsRef<Path>) -> Result<Self> {
         Self::load(path.as_ref(), false)
+    }
+
+    /// Opens the currently running program's own executable — the file
+    /// backing `/proc/self/exe` — so it can inspect and, with
+    /// [`commit_self`](Self::commit_self), rewrite its *own* memory while
+    /// it keeps running. Linux only (there is no cross-platform
+    /// equivalent of `/proc/self/exe` for a running process to read its
+    /// own on-disk image back).
+    ///
+    /// This is ordinary hot patching ([`commit_hot`](Self::commit_hot))
+    /// aimed at the calling process's own `pid`, nothing more — a process
+    /// can always read and ptrace-write its own memory, no attach step
+    /// needed, which is what makes this work at all.
+    #[cfg(target_os = "linux")]
+    pub fn open_self() -> Result<Self> {
+        // Résolu en un vrai chemin plutôt que gardé comme `/proc/self/exe`
+        // littéral : plus lisible dans les messages d'erreur et dans
+        // `CommitReport`, et évite toute confusion avec le lien magique
+        // lui-même.
+        let real = fs::canonicalize("/proc/self/exe")
+            .map_err(|e| Error::io(Path::new("/proc/self/exe"), e))?;
+        Self::load(&real, false)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn open_self() -> Result<Self> {
+        Err(Error::unsupported("open_self", std::env::consts::OS))
     }
 
     fn load(path: &Path, require_rust: bool) -> Result<Self> {
@@ -1544,6 +1572,99 @@ impl Executable {
         Ok((variant, base))
     }
 
+    /// Whether `name`'s own static is a data-carrying enum (so a field
+    /// access on it means `enum_data_static`/`set_enum_variant_field`) or a
+    /// plain struct/class/union (so it means `struct_static`/
+    /// `set_struct_field`) — the one piece of type-shape dispatch
+    /// `get_path`/`set_path` need that doesn't already live on `DwStatic`
+    /// in an immediately reusable form.
+    fn is_data_enum(&self, name: &str) -> Result<bool> {
+        Ok(self.find_static(name)?.ty.data_enum.is_some())
+    }
+
+    /// Reads whatever a small path expression names: `"NAME"` (a scalar
+    /// `static`), `"NAME.field"` (a field of a struct, class, union or
+    /// data-carrying enum `static`), `"NAME[i]"` (an element of a
+    /// fixed-size array `static`, by index) or `"NAME[i].field"` (a field
+    /// of one element of an array of structs). Dispatches to whichever of
+    /// [`Self::static_value`], [`Self::struct_static`],
+    /// [`Self::enum_data_static`], [`Self::array_static`] or
+    /// [`Self::array_element_fields`] actually fits `NAME`'s real shape, so
+    /// generic code — a config-driven list of `(path, value)` edits, say —
+    /// doesn't need to already know which one applies.
+    ///
+    /// A bitfield isn't reachable through this syntax yet (use
+    /// [`Self::struct_bitfield`] directly for one), and a path deeper than
+    /// one field or one array index past the `static`'s own name is
+    /// refused (`Error::Parse`) rather than silently stopping short of
+    /// what it asked for.
+    pub fn get_path(&self, path: &str) -> Result<Value> {
+        let (name, segments) = path::parse(path)?;
+        let not_found = |field: &str| Error::NotFound {
+            kind: "field",
+            name: field.to_string(),
+        };
+        match segments.as_slice() {
+            [] => self.static_value(&name),
+            [Segment::Field(field)] => {
+                let fields = if self.is_data_enum(&name)? {
+                    self.enum_data_static(&name)?.1
+                } else {
+                    self.struct_static(&name)?
+                };
+                fields
+                    .into_iter()
+                    .find(|(n, _)| n == field)
+                    .map(|(_, v)| v)
+                    .ok_or_else(|| not_found(field))
+            }
+            [Segment::Index(i)] => {
+                let values = self.array_static(&name)?;
+                let count = values.len();
+                values.into_iter().nth(*i).ok_or(Error::ValueOutOfRange {
+                    value: i.to_string(),
+                    target: format!("index into `{name}`, a {count}-element array"),
+                })
+            }
+            [Segment::Index(i), Segment::Field(field)] => self
+                .array_element_fields(&name, *i)?
+                .into_iter()
+                .find(|(n, _)| n == field)
+                .map(|(_, v)| v)
+                .ok_or_else(|| not_found(field)),
+            _ => Err(too_deep(path)),
+        }
+    }
+
+    /// The write counterpart of [`Self::get_path`] — same syntax, same
+    /// dispatch, this time onto [`Self::set_static`],
+    /// [`Self::set_struct_field`], [`Self::set_enum_variant_field`],
+    /// [`Self::set_array_element`] or [`Self::set_array_element_field`].
+    pub fn set_path(&mut self, path: &str, value: impl Into<Value>) -> Result<&mut Self> {
+        let value = value.into();
+        let (name, segments) = path::parse(path)?;
+        match segments.as_slice() {
+            [] => {
+                self.set_static(&name, value)?;
+            }
+            [Segment::Field(field)] => {
+                if self.is_data_enum(&name)? {
+                    self.set_enum_variant_field(&name, field, value)?;
+                } else {
+                    self.set_struct_field(&name, field, value)?;
+                }
+            }
+            [Segment::Index(i)] => {
+                self.set_array_element(&name, *i, value)?;
+            }
+            [Segment::Index(i), Segment::Field(field)] => {
+                self.set_array_element_field(&name, *i, field, value)?;
+            }
+            _ => return Err(too_deep(path)),
+        }
+        Ok(self)
+    }
+
     /// Looks up a local variable of a function and returns an editor for it.
     ///
     /// Only the initial value of the variable can be rewritten, and only in
@@ -1893,10 +2014,38 @@ impl Executable {
             pid: Some(pid),
         })
     }
+
+    /// `commit_hot`, aimed at the calling process's own `pid` — a program
+    /// modifying its own memory, right now, while it keeps running. Meant
+    /// for an [`Executable`] opened with [`open_self`](Self::open_self),
+    /// though nothing stops calling it on one opened some other way, as
+    /// long as it really is the same executable this process is running.
+    ///
+    /// Everything [`commit_hot`](Self::commit_hot) says still applies: a
+    /// function can be patched while running, just not the one currently
+    /// executing on the calling thread's own stack at the moment of the
+    /// call (its bytes would be rewritten out from under the instructions
+    /// the CPU is mid-way through fetching). Patch a *different* function —
+    /// one that hasn't been called yet, or is only called later — and the
+    /// next call to it runs the new behaviour. Linux only.
+    pub fn commit_self(&mut self) -> Result<CommitReport> {
+        self.commit_hot(std::process::id())
+    }
 }
 
 /// Renvoie l'unique élément, `None` s'il n'y en a aucun, ou une erreur
 /// `Ambiguous` listant les candidats (dédoublonnés).
+/// `get_path`/`set_path` only ever resolve one field or one array index
+/// past the `static`'s own name; anything deeper names something neither
+/// supports (rather than being silently truncated to what they do).
+fn too_deep(path: &str) -> Error {
+    Error::Parse(format!(
+        "path `{path}` is more deeply nested than `get_path`/`set_path` support \
+         (one field or one array index past the static's own name — \
+         `NAME`, `NAME.field`, `NAME[i]` or `NAME[i].field`)"
+    ))
+}
+
 fn single<'a, T>(
     kind: &'static str,
     query: &str,

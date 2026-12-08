@@ -286,25 +286,36 @@ contents are heap-allocated at runtime — there's no stable `const` way to
 push into one at compile time — so none of this is in the compiled file to
 begin with; reading one meaningfully populated needs a running process.
 `vec_info` in `dwarf.rs` recognises `Vec<T>`'s *current* internal layout by
-walking its real field names and nesting, one named `DW_TAG_member` at a
-time (via a small `member()` helper), rather than assuming fixed byte
-offsets: probing a real compiled `static mut DATA: Vec<i32>` with
+walking its real field names, rather than assuming fixed byte offsets:
+probing a real compiled `static mut DATA: Vec<i32>` with
 `readelf --debug-dump=info` showed `Vec { buf: RawVec { inner:
 RawVecInner { ptr: Unique<u8> { pointer: NonNull<u8> { pointer: *u8 } },
-cap: UsizeNoHighBit }, _marker }, len: usize }` — five single-field wrapper
-structs deep before reaching the raw pointer, and the pointer itself
-type-erased to `*u8` regardless of `T` (the real element type comes from
-`Vec`'s own `DW_TAG_template_type_parameter` named `T` instead, resolved
-separately). None of this is a stable ABI — an older `rustc` had `Unique<T>`
-and a plain `cap: usize` directly on `RawVec`, with no `RawVecInner` in
-between — so each hop is checked by name as it's taken, and the whole
-thing returns `None` (not a recognised `Vec`, same as for a type that
-genuinely isn't one) the moment a step doesn't match, rather than reading
-some other struct's unrelated fields as if they were `Vec`'s own. This is
-a fixed, small number of hops (six), known ahead of time, not the kind of
-open-ended recursion `depth` already guards `struct_fields` against, so
-it's computed once whenever a struct is resolved at `depth == 0`, the same
-gating `data_enum_info` uses.
+cap: UsizeNoHighBit }, _marker }, len: usize }` — several single-field
+wrapper structs deep before reaching the raw pointer, and the pointer
+itself type-erased to `*u8` regardless of `T` (the real element type comes
+from `Vec`'s own `DW_TAG_template_type_parameter` named `T` instead,
+resolved separately).
+
+`buf` and `len` are `Vec`'s own two top-level fields and have stayed
+stable across the rustc versions checked against, so those two are still
+found by exact name (via the small `member()` helper). What's *inside*
+`buf` is not a stable ABI, though, and has already changed shape at least
+twice across rustc releases — an older compiler had `Unique<T>` and a
+plain `cap: usize` directly on `RawVec`, with no `RawVecInner` in between;
+a newer one has been seen varying the exact nesting again. Hard-coding that
+inner chain by name broke the moment it changed again, so `find_pointer`
+replaces it with a small, generic, depth-first search: starting from
+`buf`'s own type, look at each direct field in turn; if a field's type is
+itself a raw pointer, that's the one; if it's another struct/union, search
+*inside* it the same way; a field that dead-ends in a scalar or marker type
+(`cap`, `_marker: PhantomData<T>`) simply isn't it, and the search moves on
+to the next field. This is still bounded, not the kind of open-ended
+recursion `depth` already guards `struct_fields` against: a fixed `budget`
+(total fields visited across the *whole* search, not per branch) is passed
+in and decremented on every field looked at, so the total work stays small
+and fixed regardless of how many wrapper layers rustc happens to nest
+`buf` through on a given version. `vec_info` is computed once whenever a
+struct is resolved at `depth == 0`, the same gating `data_enum_info` uses.
 
 With the layout known, `vec_static` reads the `static`'s own bytes (its
 `len` and heap-data pointer, at the offsets `vec_info` found) straight out

@@ -25,6 +25,9 @@ fn main() -> ruwrite::Result<()> {
 }
 ```
 
+**Status: v1.0.0, stable.** The public API documented below is settled —
+further breaking changes will bump the major version.
+
 ## Features
 
 - **Inspect**: format, architecture, sections, functions (demangled), statics and

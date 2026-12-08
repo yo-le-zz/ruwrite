@@ -1,5 +1,37 @@
 # Changelog
 
+## v1.0.0
+
+The project's first stable release: the public API is considered settled
+from here on (further breaking changes will bump the major version). No new
+reading/rewriting capability over v0.7.0 — this release is about making
+what's there hold up, specifically a real portability bug in `vec_static`/
+`vec_static_live` that only showed up in CI, on a different `rustc` version
+than the one this was developed and first verified against.
+
+### Fixed
+- **`vec_static`/`vec_static_live` falsely refused a perfectly ordinary
+  `Vec<T>` on some `rustc` versions** (`Error::TypeMismatch`, "a different
+  type", even though the `static` really was a scalar-element `Vec`).
+  `Vec`'s own backing allocation (`buf: RawVec<T, A>`) is explicitly *not* a
+  stable ABI, and `vec_info` (`dwarf.rs`) used to locate the real heap
+  pointer inside it by hard-coding the exact chain of wrapper-type field
+  names (`RawVec` → `RawVecInner` → `Unique` → `NonNull` → a raw pointer)
+  found by probing one specific compiler version — so it broke, silently
+  and safely (returning "not a recognised `Vec`" rather than a wrong
+  answer, by design) the moment a different `rustc` nested that chain
+  differently. `buf` and `len`, `Vec`'s own two top-level fields, are still
+  matched by exact name (they've stayed stable); what's reachable *inside*
+  `buf` is now found with a small, generic, depth-first search instead
+  (`find_pointer`, new in `dwarf.rs`): look at each direct field in
+  declaration order, and if it's a raw pointer, or itself contains one,
+  that's the hit — a dead-end field (`cap`, a `PhantomData` marker) is
+  simply skipped. This is still bounded by a fixed total-work budget, not
+  the kind of open-ended recursion `depth` already guards `struct_fields`
+  against elsewhere, so it carries no more risk than the exact-chain
+  version it replaces, while actually surviving the next time `rustc`
+  reshuffles `RawVec`'s insides.
+
 ## v0.7.0
 
 ### Added

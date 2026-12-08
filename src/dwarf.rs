@@ -924,30 +924,89 @@ fn member<'a>(
     Ok(None)
 }
 
+/// Finds a raw-pointer-typed field reachable from `entry` (a struct, class
+/// or union) by unwrapping single-purpose wrapper fields, depth-first, in
+/// declaration order — the first field whose own type is a pointer, or
+/// that itself contains one at some nested depth, wins. `budget` bounds the
+/// *total* number of fields visited across the whole search (not a
+/// per-branch limit), so this can never turn into the kind of open-ended
+/// recursion `depth` already guards `struct_fields` against elsewhere: it's
+/// a small, fixed ceiling on total work, however many fields or however
+/// deeply any one of them nests.
+///
+/// Used by `vec_info` to locate `Vec`'s heap pointer without depending on
+/// the *exact* chain of wrapper types and field names (`RawVec` →
+/// `RawVecInner` → `Unique` → `NonNull` → a raw pointer, at the time this
+/// was first written) that chain takes — which is **not a stable ABI** and
+/// has already changed across rustc versions once (an older compiler had
+/// `Unique<T>` and a plain `cap: usize` directly on `RawVec`, no
+/// `RawVecInner` in between). A field that dead-ends in a scalar, enum or
+/// other non-pointer, non-aggregate leaf (`cap`, a `PhantomData` marker...)
+/// is simply not it, and the search moves on to the next field instead of
+/// misreading it as the pointer.
+fn find_pointer<'a>(
+    unit: &Unit<'a>,
+    entry: &Entry<'a>,
+    budget: u8,
+) -> gimli::Result<Option<(usize, UnitOffset<usize>)>> {
+    if budget == 0 {
+        return Ok(None);
+    }
+    let mut remaining = budget - 1;
+    let mut cursor = unit.entries_at_offset(entry.offset())?;
+    cursor.next_dfs()?; // l'entrée elle-même
+    while let Some(child) = cursor.next_dfs()? {
+        if child.depth() <= 0 {
+            break;
+        }
+        // Seulement les membres directs : la récursion dans le type de
+        // chacun se fait explicitement ci-dessous, ce curseur ne doit pas
+        // descendre tout seul plus bas.
+        if child.depth() != 1 || child.tag() != gimli::DW_TAG_member {
+            continue;
+        }
+        let Some(AttributeValue::UnitRef(type_off)) = child.attr_value(gimli::DW_AT_type) else {
+            continue;
+        };
+        if remaining == 0 {
+            continue;
+        }
+        remaining -= 1;
+        let offset = child
+            .attr_value(gimli::DW_AT_data_member_location)
+            .and_then(|v| v.udata_value())
+            .unwrap_or(0) as usize;
+        let field_entry = unit.entry(type_off)?;
+        if field_entry.tag() == gimli::DW_TAG_pointer_type {
+            return Ok(Some((offset, type_off)));
+        }
+        if matches!(
+            field_entry.tag(),
+            gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type | gimli::DW_TAG_class_type
+        ) {
+            if let Some((inner_offset, inner_type_off)) =
+                find_pointer(unit, &field_entry, remaining)?
+            {
+                return Ok(Some((offset + inner_offset, inner_type_off)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Recognises `alloc::vec::Vec<T>`'s current internal layout well enough to
 /// locate its length and its heap-data pointer, and the element type `T`.
 ///
-/// This is **not a stable ABI** — `Vec`'s own internal fields have changed
-/// shape across rustc versions before (an older compiler had `Unique<T>` and
-/// a plain `cap: usize` directly on `RawVec`; the one this was written
-/// against, read with `readelf --debug-dump=info` on a real compiled probe,
-/// nests a `RawVecInner<A>` in between, type-erased to `*mut u8` regardless
-/// of `T`). So rather than assume fixed byte offsets, this walks the real
-/// field names one hop at a time —
-/// `Vec` → `buf` (`RawVec<T, A>`) → `inner` (`RawVecInner<A>`) → `ptr`
-/// (`Unique<u8>`) → `pointer` (`NonNull<u8>`) → `pointer` (a raw pointer) —
-/// and gives up cleanly (`Ok(None)`, the same as for a type that was never a
-/// `Vec` at all) the moment a step doesn't match what was found by
-/// probing, rather than misreading some other struct's unrelated fields as
-/// `Vec`'s own. The element type itself comes from `Vec`'s own
+/// `Vec`'s own two top-level fields — `buf` (its backing allocation) and
+/// `len` — have been stable across the rustc versions checked against; what
+/// has changed before, and might again, is `buf`'s own internal shape, so
+/// that part is found generically instead of by a fixed chain of names (see
+/// `find_pointer`). The element type itself comes from `Vec`'s own
 /// `DW_TAG_template_type_parameter` named `T` — not from the type-erased
-/// pointer, which has already lost it.
-///
-/// Each hop here is a single, fixed, named field — never the general
-/// recursion `struct_fields` limits with `depth` — so this can't reintroduce
-/// the combinatorial blow-up that guards against: there are exactly six
-/// hops, known ahead of time, not an open-ended walk through whatever types
-/// happen to nest inside one another.
+/// pointer `find_pointer` locates, which has already lost it. Any step that
+/// doesn't match gives up cleanly (`Ok(None)`, the same as for a type that
+/// was never a `Vec` at all) rather than misreading some other struct's
+/// unrelated fields as `Vec`'s own.
 fn vec_info<'a>(
     dwarf: &Dwarf<'a>,
     unit: &Unit<'a>,
@@ -966,25 +1025,10 @@ fn vec_info<'a>(
         return Ok(None);
     };
     let buf_entry = unit.entry(buf_type_off)?;
-    let Some((inner_offset, inner_type_off)) = member(dwarf, unit, &buf_entry, "inner")? else {
+    let Some((ptr_offset, raw_ptr_type_off)) = find_pointer(unit, &buf_entry, 8)? else {
         return Ok(None);
     };
-    let inner_entry = unit.entry(inner_type_off)?;
-    let Some((ptr_offset, ptr_type_off)) = member(dwarf, unit, &inner_entry, "ptr")? else {
-        return Ok(None);
-    };
-    let unique_entry = unit.entry(ptr_type_off)?;
-    let Some((pointer1_offset, pointer1_type_off)) = member(dwarf, unit, &unique_entry, "pointer")?
-    else {
-        return Ok(None);
-    };
-    let nonnull_entry = unit.entry(pointer1_type_off)?;
-    let Some((pointer2_offset, pointer2_type_off)) =
-        member(dwarf, unit, &nonnull_entry, "pointer")?
-    else {
-        return Ok(None);
-    };
-    let raw_ptr_entry = unit.entry(pointer2_type_off)?;
+    let raw_ptr_entry = unit.entry(raw_ptr_type_off)?;
     if raw_ptr_entry.tag() != gimli::DW_TAG_pointer_type {
         return Ok(None);
     }
@@ -1032,7 +1076,7 @@ fn vec_info<'a>(
 
     Ok(Some(crate::value::VecLayout {
         len_offset,
-        ptr_offset: buf_offset + inner_offset + ptr_offset + pointer1_offset + pointer2_offset,
+        ptr_offset: buf_offset + ptr_offset,
         width,
         element: Box::new(element),
     }))

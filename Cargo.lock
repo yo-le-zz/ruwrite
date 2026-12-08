@@ -120,7 +120,7 @@ checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "ruwrite"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "cpp_demangle",
  "gimli",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "ruwrite-macros"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "ruwrite-playground"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "ruwrite",
 ]
